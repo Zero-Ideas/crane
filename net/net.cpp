@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdlib>
 #include "crane.hpp"
+#include "mailbox.hpp"
 #include "json.hpp"
 #include <mutex>
 #include <deque>
@@ -255,6 +256,36 @@ struct Reader {
 };
 // Code formats. A first byte names the kind so a reply pasted where an invite belongs is caught early.
 constexpr uint8_t InviteV2=2, ReplyV2=3;
+// Short codes: the invite secret written as a UUID (version 4, so 122 of its bits are random). The code itself
+// carries nothing else; the sealed invitation waits in the meeting point's mailbox named after its hash.
+std::string uuidText(const unsigned char* s){
+    static const char* hex="0123456789abcdef";
+    std::string out;
+    for(int i=0;i<16;++i){
+        if(i==4||i==6||i==8||i==10)out+='-';
+        out+=hex[s[i]>>4];out+=hex[s[i]&15];
+    }
+    return out;
+}
+bool parseUuid(const std::string& text,unsigned char* out){
+    std::string digits;
+    for(char c:text){
+        if(c=='-')continue;
+        if(!isxdigit((unsigned char)c))return false;
+        digits+=(char)tolower((unsigned char)c);
+    }
+    if(digits.size()!=32||text.size()!=36&&text.size()!=32)return false;
+    for(int i=0;i<16;++i)out[i]=(unsigned char)std::stoi(digits.substr(i*2,2),nullptr,16);
+    return true;
+}
+std::string mailboxOf(const unsigned char* secret){
+    const char* purpose="Crane v2 mailbox";
+    unsigned char id[32];
+    crypto_generichash(id,32,(const unsigned char*)purpose,strlen(purpose),secret,16);
+    static const char* hex="0123456789abcdef";
+    std::string out;for(auto b:id){out+=hex[b>>4];out+=hex[b&15];}
+    return out;
+}
 }
 Listener::Listener(uint16_t port,const char* bind) {
     rtcWsServerConfiguration c{};
@@ -345,6 +376,11 @@ struct Tunnel::Impl {
     std::optional<Identity> self;  // direct joiner: kept across rebuilds
     uint16_t port=0;
     bool lan=false; std::array<unsigned char,6> ep{};
+    // The meeting point (mailbox.hpp): the host's sealed invitation and the joiner's sealed reply travel through
+    // it, so the code is a UUID and nobody pastes a reply. Without one the long codes and a pasted reply still work.
+    std::unique_ptr<Mailbox> mail;
+    std::string inviteText;                 // host: the long code, kept until the mailbox has the invitation
+    bool lookingUp=false,answerSent=false;  // joiner: fetching the invitation; reply handed to the mailbox
     Clock::time_point since=Clock::now(), deadline{}, wsSince{};
     Impl(Config c,View& view):cfg(std::move(c)),v(view){}
     ~Impl(){
@@ -360,6 +396,8 @@ struct Tunnel::Impl {
     void dropSocket(){if(ws>=0){rtcDeleteWebSocket(ws);ws=-1;}}
     void stopSignal(){
         dropSocket();
+        mail.reset();
+        sodium_memzero(inviteText.data(),inviteText.size()); inviteText.clear();
         listener.reset();
         sodium_memzero(key.data(),key.size());
         sodium_memzero(v.code.data(),v.code.size()); v.code.clear();
@@ -421,6 +459,10 @@ struct Tunnel::Impl {
     // ---- direct mode ----
     void hostDirect(){
         randombytes_buf(secret.data(),16);
+        if(auto url=meetingPoint();!url.empty()){
+            secret[6]=(secret[6]&0x0f)|0x40; secret[8]=(secret[8]&0x3f)|0x80;   // a version 4 UUID
+            mail=std::make_unique<Mailbox>(url,mailboxOf(secret.data()));
+        }
         deriveKeys(secret.data());
         // Best effort: a local listener lets a joiner on the same network deliver its reply by itself.
         try{
@@ -434,10 +476,24 @@ struct Tunnel::Impl {
         require(rtcSetLocalDescription(pc,"offer")>=0,"Cannot negotiate WebRTC");
         v.phase=View::Starting; since=Clock::now();
     }
+    // A short code: fetch the sealed invitation from the meeting point, then join as with a long code.
+    void joinByCode(const unsigned char* raw){
+        auto url=meetingPoint();
+        require(!url.empty(),"Short codes need Crane's meeting point, which is turned off on this computer.");
+        std::memcpy(secret.data(),raw,16);
+        deriveKeys(secret.data());
+        mail=std::make_unique<Mailbox>(url,mailboxOf(secret.data()));
+        mail->watch("offer",45);
+        lookingUp=true; v.automatic=true;
+        v.notice="Looking up the invitation...";
+        v.phase=View::Joining; since=Clock::now();
+    }
     void joinDirect(const std::string& bytes){
         Reader r(bytes);
         require(r.u8()==InviteV2,"That is not a Crane invite code");
-        auto s=r.take(16); std::memcpy(secret.data(),s.data(),16);
+        auto s=r.take(16);
+        require(!lookingUp||std::memcmp(s.data(),secret.data(),16)==0,"This code does not match its invitation");
+        std::memcpy(secret.data(),s.data(),16);
         auto flags=r.u8(); require((flags&~1)==0,"This code needs a newer version of Crane");
         lan=flags&1;
         if(lan){auto e=r.take(6);std::memcpy(ep.data(),e.data(),6);}
@@ -488,19 +544,43 @@ struct Tunnel::Impl {
         v.resumeSession=room+attempt;
         v.phase=View::Approval; since=Clock::now();
         dropSocket();
+        if(mail){mail->remove();mail.reset();}   // one person per code: the mailbox is gone
     }
     void tickDirect(){
         if(owner){
             if(v.phase==View::Starting){
                 if(!isGathered()) { require(Clock::now()-since<30s,"Could not prepare the invitation"); return; }
-                Writer w; w.u8(InviteV2); w.raw(secret.data(),16); w.u8(lan?1:0);
-                if(lan) w.raw(ep.data(),6);
-                auto d=parseSdp(localDescription());
-                v.publicAddress=publicOf(d);
-                w.str(cfg.name); w.desc(d);
-                v.code=b64(w.b); sodium_memzero(w.b.data(),w.b.size());
+                if(inviteText.empty()){
+                    Writer w; w.u8(InviteV2); w.raw(secret.data(),16); w.u8(lan?1:0);
+                    if(lan) w.raw(ep.data(),6);
+                    auto d=parseSdp(localDescription());
+                    v.publicAddress=publicOf(d);
+                    w.str(cfg.name); w.desc(d);
+                    inviteText=b64(w.b);
+                    if(mail) mail->put("offer",seal(w.b));
+                    sodium_memzero(w.b.data(),w.b.size());
+                }
+                if(mail){
+                    if(mail->posted()){
+                        v.code=uuidText(secret.data()); v.automatic=true;
+                        mail->watch("answer",24*3600);
+                    }else if(auto why=mail->failure();!why.empty()){
+                        mail.reset();   // fall back to the long code and a pasted reply
+                        v.code=inviteText;
+                        v.notice=why+". They will need to send you a reply code.";
+                    }else return;   // still handing the invitation to the meeting point
+                }else v.code=inviteText;
+                sodium_memzero(inviteText.data(),inviteText.size()); inviteText.clear();
                 v.phase=View::Waiting; since=Clock::now();
                 return;
+            }
+            if(v.phase==View::Waiting && mail){
+                if(auto bytes=mail->received()){
+                    try{acceptReply(*bytes);}
+                    catch(const std::exception&){v.notice="Ignored an answer that was not made for this invitation.";}
+                    sodium_memzero(bytes->data(),bytes->size());
+                    if(v.phase==View::Approval) return;
+                }
             }
             if(v.phase==View::Waiting && listener){
                 // A stranger on the network can connect but cannot produce a valid reply. Drop such sockets
@@ -513,16 +593,40 @@ struct Tunnel::Impl {
             }
             return;
         }
+        if(lookingUp){
+            if(auto sealed=mail->received()){
+                lookingUp=false;
+                std::string bytes;
+                try{bytes=open(*sealed);}catch(const std::exception&){throw std::runtime_error("This code does not match its invitation.");}
+                lookingUp=true;   // joinDirect checks the invitation carries this code's secret
+                joinDirect(bytes);
+                lookingUp=false;
+                sodium_memzero(bytes.data(),bytes.size());
+                v.notice.clear();
+            }else if(auto why=mail->failure();!why.empty())
+                throw std::runtime_error(why=="timeout"?"No invitation was found for this code. It may have expired or been used, "
+                                                        "or the code was mistyped.":why);
+            return;
+        }
         if(!replied && isGathered()){
             auto d=parseSdp(localDescription());
             v.publicAddress=publicOf(d);
             Writer w; w.str(attempt); w.str(cfg.name); w.desc(d);
             replyBytes=seal(w.b); sodium_memzero(w.b.data(),w.b.size());
-            v.reply=b64(replyBytes); replied=true;
+            replied=true;
+            if(mail){mail->put("answer",replyBytes);answerSent=true;v.notice="Waiting for "+v.peer+" to let you in...";}
+            else v.reply=b64(replyBytes);
             if(lan){
                 rtcWsConfiguration c{}; c.maxMessageSize=65536; c.connectionTimeoutMs=5000;
                 auto url="ws://"+v.endpoint;
                 ws=rtcCreateWebSocketEx(url.c_str(),&c);   // fails quietly when the host is not local
+            }
+        }
+        if(answerSent&&mail){
+            if(mail->conflict())throw std::runtime_error("This code was already used by someone else. Ask for a new one.");
+            if(auto why=mail->failure();!why.empty()){   // fall back to a pasted reply
+                mail.reset();answerSent=false;v.automatic=false;
+                v.reply=b64(replyBytes);v.notice=why+". Send the reply code to "+v.peer+" instead.";
             }
         }
         if(ws>=0){
@@ -545,6 +649,11 @@ struct Tunnel::Impl {
         else {
             code=trimmed(code);
             require(!code.empty(),"Paste a join code");
+            if(unsigned char raw[16];code.find('#')==std::string::npos&&parseUuid(code,raw)){
+                direct=true;v.via="direct";joinByCode(raw);
+                sodium_memzero(raw,16);
+                return;
+            }
             if(code.find('#')==std::string::npos && code.size()!=22){
                 auto bytes=unb64(code,"Check the join code");
                 require(!bytes.empty(),"Check the join code");

@@ -14,3 +14,7 @@ __pycache__/
 # Built release sets (releases/<os>/<cpu>/). The trusted root and channel name are committed.
 /releases/*/
 *.key
+
+# Meeting point (rendezvous/): wrangler's packages and local state
+/rendezvous/node_modules/
+/rendezvous/.wrangler/

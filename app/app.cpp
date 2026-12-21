@@ -395,13 +395,17 @@ struct Desktop {
             ui::TextUnformatted("Host a tunnel");
             ui::Spacing();
             if(v.phase==View::Waiting){
-                ui::TextDisabled("1. Send this invite code to one person");
+                ui::TextDisabled(v.automatic?"Send this code to one person":"1. Send this invite code to one person");
                 codeField("##mycode",v.code);
                 if(ui::Button(Clock::now()-copied<2s?"Copied!":"Copy code"))copyCode(v);
                 ui::SameLine();
                 if(ui::Button("Close tunnel"))disconnect(v);
                 reach(v);
-                if(v.via=="direct"){
+                if(v.via=="direct"&&v.automatic){
+                    ui::Spacing();
+                    ui::TextDisabled("They paste it under Join a tunnel. You'll be asked to let them in.");
+                    ui::TextDisabled("The code works once, for 24 hours.");
+                }else if(v.via=="direct"){
                     ui::Spacing();
                     ui::TextDisabled("2. Paste the reply code they send back");
                     ui::SetNextItemWidth(-1);
@@ -444,7 +448,8 @@ struct Desktop {
                         ui::SetClipboardText(v.reply.c_str());replyCopied=Clock::now();
                     }
                     ui::SameLine();
-                }else ui::TextDisabled(v.phase==View::Joining?(v.via=="direct"?"Preparing a reply...":"Waiting for host approval..."):"Connecting securely...");
+                }else if(v.automatic&&v.phase==View::Joining)ui::TextDisabled("%s",v.notice.empty()?"Connecting...":v.notice.c_str());
+                else ui::TextDisabled(v.phase==View::Joining?(v.via=="direct"?"Preparing a reply...":"Waiting for host approval..."):"Connecting securely...");
                 if(ui::Button("Cancel connection"))disconnect(v);
                 if(!v.reply.empty())ui::TextDisabled("%s",v.notice.empty()?"Waiting for the host to connect...":v.notice.c_str());
                 reach(v);
@@ -611,7 +616,8 @@ struct Desktop {
         transfers(v);
         if(!v.error.empty())ui::TextWrapped("%s",v.error.c_str());
         if(!uiError.empty())ui::TextWrapped("%s",uiError.c_str());
-        if(!v.notice.empty()&&v.notice!="Delivered and verified"&&v.notice!="Received and verified")
+        if(!v.notice.empty()&&v.notice!="Delivered and verified"&&v.notice!="Received and verified"&&
+           !(v.automatic&&v.phase==View::Joining))   // shown in the Join column instead
             ui::TextWrapped("%s",v.notice.c_str());
         ui::SeparatorText("Send queue");
         if(ui::Button("Add files..."))add(false);
@@ -681,7 +687,7 @@ struct Desktop {
         }
         if(about){ui::OpenPopup("About Crane");about=false;}
         if(ui::BeginPopupModal("About Crane",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-            ui::TextUnformatted("Crane 0.1   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nInvite and reply codes include your local and public addresses.\nThey work across the internet without a server of Crane's:\nthe joiner sends a reply code back to the host.");
+            ui::TextUnformatted("Crane 0.1   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nShort codes are swapped through Crane's meeting point, which only\never sees encrypted connection details, never your files.\nIf it can't be reached, Crane falls back to long codes and a reply code.");
             if(ui::Button("Close"))ui::CloseCurrentPopup();
             ui::EndPopup();
         }

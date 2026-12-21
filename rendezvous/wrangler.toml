@@ -1,0 +1,17 @@
+# Crane's meeting point (see src/index.js). Deploy with:  npx wrangler deploy   (from this folder)
+# The free Workers plan is enough: Durable Objects with SQLite storage are included.
+name = "crane-rendezvous"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "MAILBOX"
+class_name = "Mailbox"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Mailbox"]
+
+[observability]
+enabled = false

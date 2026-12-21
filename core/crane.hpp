@@ -29,6 +29,7 @@ struct View {
     enum Phase { Idle, Starting, Waiting, Joining, Approval, Connecting, Online } phase=Idle;
     std::string code, endpoint, peer, route, error, notice;
     std::string reply;   // a joiner's reply code for the host, when no local path delivered it
+    bool automatic=false;   // the code is short and the reply travels by itself through the meeting point
     std::string via;     // how the invitation travels: "direct" (codes only) or "broker"
     std::string publicAddress;   // the address the STUN server reported for this side, if any
     std::string resumeSession;

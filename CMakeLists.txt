@@ -18,9 +18,14 @@ find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 set(D ${CMAKE_SOURCE_DIR}/deps)
 set(I ${D}/imgui-1.92.9b)
 # Layout follows ARCHITECTURE.md: core/ net/ transfer/ storage/ app/ broker/ tests/
-add_library(crane_core net/net.cpp transfer/transfer.cpp)
-target_include_directories(crane_core PUBLIC ${D} core storage)
-target_link_libraries(crane_core PUBLIC LibDataChannel::LibDataChannel unofficial-sodium::sodium Threads::Threads OpenSSL::Crypto)
+add_library(crane_core net/net.cpp net/mailbox.cpp transfer/transfer.cpp)
+target_include_directories(crane_core PUBLIC ${D} core storage net)
+target_link_libraries(crane_core PUBLIC LibDataChannel::LibDataChannel unofficial-sodium::sodium Threads::Threads OpenSSL::Crypto
+  PRIVATE CURL::libcurl)
+# The meeting point short invite codes use (rendezvous/): its address, built in. Empty: long codes and replies.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/rendezvous/url.txt)
+file(STRINGS ${CMAKE_SOURCE_DIR}/rendezvous/url.txt CRANE_RENDEZVOUS_URL LIMIT_COUNT 1)
+target_compile_definitions(crane_core PRIVATE "CRANE_RENDEZVOUS_DEFAULT=\"${CRANE_RENDEZVOUS_URL}\"")
 if(WIN32)
   target_link_libraries(crane_core PUBLIC ws2_32 iphlpapi crypt32 bcrypt)
 endif()
@@ -221,7 +226,11 @@ file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/tunnel-slow ${CMAKE_CURRENT_BINA
 add_test(NAME tunnel_slow_reply COMMAND crane_tests --slow-reply ${CMAKE_CURRENT_BINARY_DIR}/tunnel-slow)
 set_tests_properties(tunnel_slow_reply PROPERTIES TIMEOUT 150)
 add_test(NAME tunnel_internet_stun COMMAND crane_tests --stun ${CMAKE_CURRENT_BINARY_DIR}/tunnel-stun)
-set_tests_properties(tunnel_internet_stun PROPERTIES TIMEOUT 90 LABELS network)
+set_tests_properties(tunnel_internet_stun PROPERTIES TIMEOUT 90 LABELS network ENVIRONMENT CRANE_RENDEZVOUS=off)
+# Short codes: a UUID alone connects two peers through a local stand-in for the meeting point (rendezvous/).
+add_test(NAME tunnel_short_code COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mailbox.py
+  $<TARGET_FILE:crane_tests> ${CMAKE_CURRENT_BINARY_DIR}/tunnel-mailbox)
+set_tests_properties(tunnel_short_code PROPERTIES TIMEOUT 120)
 add_test(NAME journal COMMAND crane_journal_tests)
 set_tests_properties(journal PROPERTIES TIMEOUT 60)
 add_test(NAME engine_ipc COMMAND crane_engine_tests)
@@ -298,6 +307,6 @@ install(DIRECTORY $<TARGET_FILE_DIR:CraneLauncher>/releases/ DESTINATION release
 get_property(crane_tests DIRECTORY PROPERTY TESTS)
 foreach(t ${crane_tests})
   if(NOT t STREQUAL "tunnel_internet_stun")
-    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT CRANE_LOOPBACK_ONLY=1 CRANE_UPDATE_SOURCE=off)
+    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT CRANE_LOOPBACK_ONLY=1 CRANE_UPDATE_SOURCE=off CRANE_RENDEZVOUS=off)
   endif()
 endforeach()

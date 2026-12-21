@@ -216,6 +216,47 @@ static void replyCodes(const fs::path& base,bool slowHost=false,std::string ice=
     std::cout<<"Reply code connection "<<(slowHost?"after ICE timeout ":"")<<"OK ("<<invite.size()<<" + "<<reply.size()<<" characters)"<<std::endl;
 }
 
+// Short codes through the meeting point (CRANE_RENDEZVOUS, a local stand-in here): the host shows a UUID, the
+// joiner pastes only that, and the joiner's reply reaches the host by itself. Nobody pastes a reply code.
+static void shortCodes(const fs::path& base){
+    Peer a(base/"sa"),b(base/"sb"),c(base/"sc"),d(base/"sd");
+    auto wait=[&](auto pred,auto limit,const char* what){
+        auto deadline=Clock::now()+limit;
+        while(!pred()){
+            a.tick();b.tick();c.tick();d.tick();
+            require(a.view.error.empty(),("A: "+a.view.error).c_str());
+            require(b.view.error.empty(),("B: "+b.view.error).c_str());
+            require(Clock::now()<deadline,what);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    a.start({"Alice","","","192.0.2.1"});   // no local listener: only the meeting point can carry the reply
+    wait([&]{return a.view.phase==View::Waiting;},20s,"host did not get a short code");
+    auto code=a.view.code;
+    require(code.size()==36&&code[8]=='-'&&code[14]=='4'&&a.view.automatic,("not a UUID code: "+code).c_str());
+    // A code nobody created is refused with a reason.
+    d.start({"Dan"},"00000000-0000-4000-8000-000000000000");
+    b.start({"Bob"},code);
+    wait([&]{return a.view.phase==View::Approval;},30s,"the reply did not reach the host by itself");
+    require(a.view.peer=="Bob"&&b.view.reply.empty()&&b.view.automatic,"joiner should not need a reply code");
+    // The code is used up: a second person with it is turned away.
+    c.start({"Carol"},code);
+    a.approve();
+    wait([&]{return a.view.phase==View::Online&&b.view.phase==View::Online;},30s,"short-code peers did not connect");
+    a.offer({base/"reply.txt"});wait([&]{return b.view.in.pending;},20s,"offer");
+    b.accept(base/"got");wait([&]{return !a.view.out&&!b.view.in;},20s,"transfer");
+    require(fs::exists(b.view.received/"reply.txt"),"short-code transfer");
+    auto deadline=Clock::now()+60s;
+    while(c.view.error.empty()||d.view.error.empty()){
+        a.tick();b.tick();c.tick();d.tick();
+        require(Clock::now()<deadline,"used and unknown codes were not refused");
+        std::this_thread::sleep_for(5ms);
+    }
+    require(c.view.error.find("No invitation was found")!=std::string::npos,("second joiner: "+c.view.error).c_str());
+    require(d.view.error.find("No invitation was found")!=std::string::npos,("unknown code: "+d.view.error).c_str());
+    std::cout<<"Short code connection OK ("<<code<<"), used and unknown codes refused"<<std::endl;
+}
+
 int main(int argc,char** argv){
     if(sodium_init()<0)return 1;
     rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();
@@ -228,6 +269,11 @@ int main(int argc,char** argv){
             auto base=fs::canonical(fs::path(argv[2]));
             std::ofstream(base/"reply.txt")<<"hello";
             replyCodes(base,true);rtcCleanup();return 0;
+        }
+        if(argc==3&&std::string(argv[1])=="--short-code"){
+            auto base=fs::canonical(fs::path(argv[2]));
+            std::ofstream(base/"reply.txt")<<"hello";
+            shortCodes(base);rtcCleanup();return 0;
         }
         if(argc==3&&std::string(argv[1])=="--stun"){   // needs internet access: asks the default public STUN server
             auto base=fs::canonical(fs::path(argv[2]));
