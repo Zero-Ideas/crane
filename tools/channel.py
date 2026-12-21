@@ -1,6 +1,6 @@
 """Crane's update channel on GitHub: one release, tag "updates", whose assets are the signed repository.
 
-  python tools/channel.py upload ASSETS [--repo OWNER/REPO] [--tag updates]
+  python tools/channel.py upload ASSETS [--releases releases] [--repo OWNER/REPO] [--tag updates]
       Uploads the folder CranePublish export wrote, timestamp last, then deletes assets that are no longer part of
       the channel. Needs the GitHub CLI (gh), signed in with write access.
   python tools/channel.py refresh [--repo OWNER/REPO] [--tag updates] [--days 14]
@@ -34,7 +34,19 @@ def existing_assets(repo, tag):
     return {a["name"] for a in json.loads(gh("release", "view", tag, "-R", repo, "--json", "assets"))["assets"]}
 
 
-def upload(folder, repo, tag):
+def launchers(releases):
+    """CraneLauncher from each releases/<os>/<cpu>/, under a name people can find: CraneLauncher-<os>-<cpu>[.exe]."""
+    out = []
+    for manifest in sorted(Path(releases).glob("*/*/release.json")):
+        folder = manifest.parent
+        for name in ("CraneLauncher.exe", "CraneLauncher"):
+            if (folder / name).is_file():
+                suffix = ".exe" if name.endswith(".exe") else ""
+                out.append((folder / name, f"CraneLauncher-{folder.parent.name}-{folder.name}{suffix}"))
+    return out
+
+
+def upload(folder, repo, tag, releases=None):
     files = sorted(p for p in folder.iterdir() if p.is_file() and p.name.startswith("crane-"))
     if not any(p.name == TIMESTAMP for p in files):
         raise SystemExit(f"{folder} is not a CranePublish export (no timestamp asset)")
@@ -47,7 +59,14 @@ def upload(folder, repo, tag):
         gh("release", "upload", tag, "-R", repo, "--clobber", *map(str, rest[i:i + 20]))
     gh("release", "upload", tag, "-R", repo, "--clobber", str(folder / TIMESTAMP))
     keep = {p.name for p in files}
-    stale = sorted(n for n in existing_assets(repo, tag) if n.startswith("crane-") and n not in keep)
+    # The launchers themselves, to download and send: on its own each one installs the newest signed Crane.
+    with tempfile.TemporaryDirectory() as tmp:
+        for source, name in launchers(releases) if releases else []:
+            copy = Path(tmp) / name
+            shutil.copy2(source, copy)
+            gh("release", "upload", tag, "-R", repo, "--clobber", str(copy))
+            keep.add(name)
+    stale = sorted(n for n in existing_assets(repo, tag) if (n.startswith("crane-") or n.startswith("CraneLauncher-")) and n not in keep)
     for name in stale:
         gh("release", "delete-asset", tag, name, "-R", repo, "-y")
     print(json.dumps({"uploaded": len(files), "removed": len(stale), "release": f"{repo}@{tag}"}, indent=2))
@@ -97,6 +116,7 @@ def main(argv):
     sub = p.add_subparsers(dest="command", required=True)
     u = sub.add_parser("upload")
     u.add_argument("assets")
+    u.add_argument("--releases", default="releases", help="also upload CraneLauncher from each releases/<os>/<cpu>/")
     r = sub.add_parser("refresh")
     r.add_argument("--days", type=int, default=14)
     for s in (u, r):
@@ -104,7 +124,7 @@ def main(argv):
         s.add_argument("--tag", default="updates")
     a = p.parse_args(argv)
     if a.command == "upload":
-        upload(Path(a.assets), a.repo, a.tag)
+        upload(Path(a.assets), a.repo, a.tag, a.releases)
     else:
         if not 1 <= a.days <= 60:
             raise SystemExit("--days must be between 1 and 60")
