@@ -108,31 +108,48 @@ static void unregisterApp(const fs::path& dir,std::vector<std::string>& failed){
 // The launcher is the whole installer: sent on its own, it downloads the newest signed Crane for this computer
 // from the update channel and installs that. A releases folder beside it is used when it is newer, or when the
 // channel cannot be reached.
-static json installCrane(Console& c,bool desktop){
+// `modules` are the modules chosen before installing: only their libraries are downloaded and copied, and they are
+// switched on, so the installed Crane opens with exactly those tabs. Others can be added later from Crane.
+static json installCrane(Console& c,bool desktop,const std::set<std::string>& modules={}){
     auto launcherHome=c.home;
     auto target=installDir(),self=selfPath();
     check(!runningInstalled(),"Crane is already installed in "+utf8(target)+".");
+    for(auto& id:modules)check(modules::bundled(id)!=nullptr,"Unknown module "+id);
+    c.countInstall=false;
+    struct Restore{Console& c;~Restore(){c.countInstall=true;}} restore{c};
     json fetched=nullptr;
     std::string offline;
     if(updateSource()){
-        c.countInstall=false;
-        struct Restore{Console& c;~Restore(){c.countInstall=true;}} restore{c};
-        try{fetched=c.run({"release-download"});}
+        Args download{"release-download"};download.insert(download.end(),modules.begin(),modules.end());
+        try{fetched=c.run(download);}
         catch(const std::exception& e){offline=e.what();release::reportLog("Could not download: "+offline);}
     }else offline="this launcher has no update channel";
     auto set=activeSet(launcherHome);
     check(set.has_value(),"Could not download Crane ("+offline+"), and there is no releases/"+platformPath()+" folder beside the launcher.");
-    uint64_t setSize=0;for(auto& [n,f]:set->files)setSize+=f.length;
+    // Crane itself and the chosen modules' libraries. A local releases folder may hold every module; only these are copied.
+    auto libraries=libraryFiles(modules);
+    std::map<std::string,ReleaseFile> files;
+    std::error_code ec;
+    for(auto& [name,f]:set->files){
+        bool wanted=!isModuleFile(name)||libraries.count(name);
+        if(wanted){
+            check(fs::is_regular_file(set->file(name),ec),"Crane "+set->version+" is missing "+name+". Try again.");
+            files[name]=f;
+        }
+    }
+    uint64_t setSize=0;for(auto& [n,f]:files)setSize+=f.length;
     if(!release::current||!release::current->snapshot().total){   // nothing was downloaded: the files are here already
         release::reportTotal(setSize);release::reportDownloaded(setSize);
         release::reportLog("Using Crane "+set->version+" from "+utf8(set->dir));
     }
+    release::reportInstallTotal(setSize);   // green fills as these files are copied into place
     release::reportLog("Installing Crane "+set->version+" into "+utf8(target));
     auto dest=target/"releases"/platformDir();
     fs::create_directories(dest);
-    // Files an older installation had that this version no longer ships.
-    if(auto old=readSet(dest))
-        for(auto& [name,f]:old->files)if(!set->has(name)){std::error_code ec;fs::remove(dest/fs::u8path(name),ec);}
+    // Files an older installation had that are not part of this one: from older versions, or modules not chosen
+    // now (a stale copy would not match this release.json).
+    for(auto& e:fs::directory_iterator(dest,ec))
+        if(e.is_regular_file()&&e.path().filename()!="release.json"&&!files.count(utf8(e.path().filename())))fs::remove(e.path(),ec);
     uint64_t bytes=0;
     auto place=[&](const fs::path& from,const fs::path& to,const std::string& sha){
         auto tmp=to;tmp+=".partial";
@@ -147,7 +164,7 @@ static json installCrane(Console& c,bool desktop){
 #endif
         bytes+=fs::file_size(to,ec);
     };
-    for(auto& [name,f]:set->files){
+    for(auto& [name,f]:files){
         place(set->file(name),dest/fs::u8path(name),f.sha256);
         release::reportInstalled(f.length);
         release::reportLog("Installed "+name+" ("+release::byteText(f.length)+", verified)");
@@ -156,7 +173,16 @@ static json installCrane(Console& c,bool desktop){
     // The launcher from the set when it has one, so an old launcher installs the new one; else this one.
     if(set->has(LauncherFile))place(set->file(LauncherFile),target/LauncherFile,set->files.at(LauncherFile).sha256);
     else place(self,target/LauncherFile,"");
-    std::error_code ec;
+    // Switch the chosen modules on, from the files just verified, so Crane starts with them.
+    if(!modules.empty()){
+        Args plan{"plan"};plan.insert(plan.end(),modules.begin(),modules.end());
+        auto p=c.run(plan);
+        if(!p["blockers"].empty())release::reportLog("Some modules could not be added: "+p["blockers"].dump());
+        else if(!p["steps"].empty()){
+            Args apply{"apply",p["approval"].get<std::string>()};apply.insert(apply.end(),modules.begin(),modules.end());
+            c.run(apply);
+        }
+    }
     auto from=self.parent_path();
     if(fs::is_regular_file(from/"README.md",ec))place(from/"README.md",target/"README.md","");
     for(auto& e:fs::directory_iterator(from/"licenses",ec))
@@ -178,7 +204,7 @@ static json installCrane(Console& c,bool desktop){
 #endif
 #endif
     return {{"installed",utf8(target)},{"version",set->version},{"launcher",utf8(target/LauncherFile)},{"shortcuts",shortcuts},
-            {"downloaded",set->downloaded},{"channel_problem",offline.empty()?json(nullptr):json(offline)}};
+            {"downloaded",set->downloaded},{"modules",modules},{"channel_problem",offline.empty()?json(nullptr):json(offline)}};
 }
 // Starts the installed launcher with the same profile choice. Returns an empty string on success.
 static std::string startInstalled(const fs::path& root,bool customProfile){

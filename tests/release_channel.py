@@ -74,6 +74,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert info["version"] is None and info["channel"] == str(repo), info
     check = run("release-check")
     assert check["update"] and check["available"] == "9.0.0" and check["current"] is None, check
+    module = f"crane_module_networks{suffix}"
+    is_module = lambda name: name.startswith("crane_module_")
+    core = {n for n in manifest["files"] if not is_module(n)}
+    assert check["sizes"]["crane"] == sum(manifest["files"][n]["length"] for n in core), check
+    assert check["sizes"]["modules"]["networks"] == manifest["files"][module]["length"], check
+    assert check["sizes"]["modules"]["admin"] == 0, check   # it uses the Networks library
 
     # Choose a module first, so the download also moves it onto the new set.
     plan = run("plan", "networks")
@@ -84,16 +90,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (cache / "complete").exists()
     log = (profile / "logs" / "install.log").read_text(encoding="utf-8")
     assert "Downloading" in log and "Verified" in log and "Finished" in log, log
+    # Only Crane itself: no module was chosen, so no module library is downloaded.
     for name, meta in manifest["files"].items():
-        assert hashlib.sha256((cache / name).read_bytes()).hexdigest() == meta["sha256"], name
+        if is_module(name):
+            assert not (cache / name).exists(), name
+        else:
+            assert hashlib.sha256((cache / name).read_bytes()).hexdigest() == meta["sha256"], name
     info = run("release-info")
     assert info["version"] == "9.0.0" and info["downloaded"], info
     assert not run("release-check")["update"]
 
     plan = run("plan", "networks")
     assert not plan["blockers"], plan
-    run("apply", plan["approval"], "networks")
-    module = f"crane_module_networks{suffix}"
+    run("apply", plan["approval"], "networks")          # downloads the Networks library now, verified
+    assert (cache / module).exists()
+    assert not (cache / f"crane_module_studio{suffix}").exists()
     digest = manifest["files"][module]["sha256"]
     assert (profile / "modules" / "networks" / digest / module).read_bytes() == (cache / module).read_bytes()
 
@@ -117,15 +128,23 @@ with tempfile.TemporaryDirectory() as tmp:
     target, subkey = tmp / "Programs" / "Crane", "Software\\CraneChannelTest-" + str(os.getpid())
     env_install = dict(env, CRANE_INSTALL_DIR=str(target), CRANE_SHORTCUT_DIR=str(tmp / "links"), CRANE_UNINSTALL_SUBKEY=subkey)
     try:
-        p = subprocess.run([sent / launcher.name, "--profile", tmp / "friend", "install-crane"], capture_output=True,
+        p = subprocess.run([sent / launcher.name, "--profile", tmp / "friend", "install-crane", "--modules", "packages"], capture_output=True,
                            text=True, timeout=180, env=env_install, cwd=tmp)
         assert p.returncode == 0, (p.stdout, p.stderr)
         done = json.loads(p.stdout)
         assert done["version"] == "9.0.0" and done["downloaded"] and done["channel_problem"] is None, done
         log = (tmp / "friend" / "logs" / "install.log").read_text(encoding="utf-8")
         assert "Installing Crane" in log and "Installed" in log and "Finished" in log, log
+        installed = target / "releases" / host_os / host_cpu
+        packages = f"crane_module_packages{suffix}"
         for name, meta in manifest["files"].items():
-            assert hashlib.sha256((target / "releases" / host_os / host_cpu / name).read_bytes()).hexdigest() == meta["sha256"], name
+            if is_module(name) and name != packages:
+                assert not (installed / name).exists(), name    # not chosen, not downloaded
+            else:
+                assert hashlib.sha256((installed / name).read_bytes()).hexdigest() == meta["sha256"], name
+        friend = json.loads((tmp / "friend" / "features.json").read_text())
+        assert "packages" in friend["installed"] and "networks" not in friend["installed"], friend
+        assert "Installing module Packages" in log, log
         assert (target / launcher.name).read_bytes() == (staged / launcher.name).read_bytes()
     finally:
         if os.name == "nt":
@@ -146,7 +165,7 @@ with tempfile.TemporaryDirectory() as tmp:
     data[len(data) // 2] ^= 0xFF                       # same length, one byte changed
     target.write_bytes(bytes(data))
     bad = tmp / "profile-bad"
-    r = run("release-download", fail=True, prof=bad)
+    r = run("release-download", "networks", fail=True, prof=bad)
     assert not (bad / "releases" / host_os / host_cpu / "9.0.0" / "complete").exists(), r.stderr
 
     # Offline: a launcher beside its own releases folder installs from it with the channel switched off.

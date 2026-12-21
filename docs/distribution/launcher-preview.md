@@ -1,6 +1,6 @@
 # Crane Launcher development preview
 
-Open Settings > Features in the desktop. The default profile stores launcher state under Launcher inside the Crane profile. A custom `--profile DIR` uses DIR for both launcher state and the matching desktop engine endpoint. Run commands from the folder containing the binaries. The examples use PowerShell. On macOS and Linux use the executable without .exe.
+Open Settings > Add or remove modules... in the desktop. The default profile stores launcher state under Launcher inside the Crane profile. A custom `--profile DIR` uses DIR for both launcher state and the matching desktop engine endpoint. Run commands from the folder containing the binaries. The examples use PowerShell. On macOS and Linux use the executable without .exe.
 
 This is an unsigned test channel. Only use trusted test projects and executables. An approved executable runs as the current user. Signed metadata establishes which root authorized a build and does not sandbox the build.
 
@@ -8,7 +8,7 @@ This is an unsigned test channel. Only use trusted test projects and executables
 
 Features shows optional modules and the permissions added by each change. Review the complete desired set before applying. Studio includes Packages. Administration includes Networks. Removing a selection preserves its data. The stock desktop does not need the launcher.
 
-Modules are shared libraries shipped in the `modules` folder beside CraneLauncher (`crane_module_packages`, `crane_module_studio`, `crane_module_networks`; Administration is a capability of the Networks module). Applying a change copies each bundled library to `<launcher state>\modules\<id>\<sha256>\` after checking its SHA-256 and records the active build in `modules\<id>\active.json`. Crane rereads the feature profile every two seconds and when it regains focus, verifies the hash again, attaches the library and adds its menu. Removing a module detaches it and keeps its files. The commands below run inside the installed module, so they fail with "Enable ... under Features" until that module is active. The module interface is `modules/module.h`: a versioned C ABI in which every library brings its own runtime and borrows Crane's Dear ImGui context and allocator.
+Modules are shared libraries shipped in the `modules` folder beside CraneLauncher (`crane_module_packages`, `crane_module_studio`, `crane_module_networks`; Administration is a capability of the Networks module). Applying a change copies each bundled library to `<launcher state>\modules\<id>\<sha256>\` after checking its SHA-256 and records the active build in `modules\<id>\active.json`. Crane rereads the feature profile every two seconds and when it regains focus, verifies the hash again, attaches the library and adds its tab. A library missing from the release folder is downloaded from the update channel and verified first. Removing a module detaches it and keeps its files. The commands below run inside the installed module, so they fail with "Enable ... under Features" until that module is active. The module interface is `modules/module.h`: a versioned C ABI in which every library brings its own runtime and borrows Crane's Dear ImGui context and allocator.
 
 ```powershell
 $launcher = ".\CraneLauncher.exe"

@@ -26,7 +26,8 @@ struct Feature {
     virtual ~Feature()=default;
     virtual json run(const Args& args)=0;   // one launcher command. Throws with a sentence for the user
     virtual void menu(){}
-    virtual void draw(){}
+    virtual void draw(){}   // every frame: background work, and the floating window for hosts without tabs
+    virtual void page(){}   // the tab's contents, inside the host's window
 };
 std::unique_ptr<Feature> makeFeature();     // defined by each module
 
@@ -126,6 +127,7 @@ template<class F> void guarded(F&& f){
 }
 inline void menu(){guarded([]{feature->menu();});}
 inline void draw(){guarded([]{feature->draw();});}
+inline void page(){guarded([]{feature->page();});}
 inline int command(const char* args,const char** result){
     thread_local std::string reply;
     try{
@@ -146,6 +148,7 @@ inline void detach(){
 #define CRANE_DEFINE_MODULE(ID,TITLE) \
     extern "C" CRANE_MODULE_EXPORT const CraneModule* crane_module(uint32_t abi){ \
         static const CraneModule m={CRANE_MODULE_ABI,sizeof(CraneModule),ID,TITLE,crane::module::attach, \
-            crane::module::lastError,crane::module::menu,crane::module::draw,crane::module::command,crane::module::detach}; \
+            crane::module::lastError,crane::module::menu,crane::module::draw,crane::module::command,crane::module::detach, \
+            crane::module::page}; \
         return abi==CRANE_MODULE_ABI?&m:nullptr; \
     }

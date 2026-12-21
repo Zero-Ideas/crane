@@ -167,7 +167,7 @@ struct Packages final:module::Feature {
             nextRefresh=now+(355+randombytes_uniform(11))*60;
             runner.send({"refresh-subscriptions"});
         }
-        if(open&&!listed&&!runner.busy()){listed=true;runner.send({"list"});}
+        if((open||visible)&&!listed&&!runner.busy()){listed=true;runner.send({"list"});}
         json result;
         if(runner.poll(result)){
             auto& cmd=runner.sent.front();
@@ -179,10 +179,17 @@ struct Packages final:module::Feature {
                 if(cmd=="refresh-subscriptions")listed=false;
             }
         }
-        if(!open)return;
+        visible=false;
+        if(!open)return;   // a host without tabs: the floating window
         float em=ui::GetFontSize();
         ui::SetNextWindowSize({46*em,34*em},ImGuiCond_FirstUseEver);
-        if(!ui::Begin("Packages",&open,ImGuiWindowFlags_NoSavedSettings)){ui::End();return;}
+        if(ui::Begin("Packages",&open,ImGuiWindowFlags_NoSavedSettings))body();
+        ui::End();
+    }
+    bool visible=false;   // its tab was drawn this frame
+    void page()override{visible=true;body();}
+    void body(){
+        float em=ui::GetFontSize();
         ui::BeginDisabled(runner.busy());
         ui::SeparatorText("Installed applications");
         button("Refresh",{"list"});
@@ -253,7 +260,6 @@ struct Packages final:module::Feature {
         ui::EndDisabled();
         if(!runner.status.empty()){ui::Spacing();line(runner.status);}
         progress_ui::panel(progress,utf8(home/"logs"/"packages.log"));
-        ui::End();
     }
 };
 }

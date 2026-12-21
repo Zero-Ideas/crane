@@ -13,6 +13,7 @@
 #include "progress_ui.hpp"
 #include <future>
 #include <fstream>
+#include <sstream>
 #ifdef _WIN32
 #include <shlobj.h>
 #else
@@ -162,9 +163,16 @@ int main(int argc,char** argv)try{
         std::cout<<json{{"scheduled",true},{"program",r.program},{"data",r.data},{"received",r.received}}.dump(2)<<std::endl;
         return 0;
     }
-    if(args[0]=="install-crane"){   // install-crane [--desktop-shortcut]   ("install" is a Packages command)
-        check(args.size()==1||(args.size()==2&&args[1]=="--desktop-shortcut"),"install-crane takes only --desktop-shortcut");
-        std::cout<<logged("Installing Crane",[&]{return installCrane(c,args.size()==2);}).dump(2)<<std::endl;
+    if(args[0]=="install-crane"){   // install-crane [--desktop-shortcut] [--modules a,b]   ("install" is a Packages command)
+        bool desktop=false;std::set<std::string> chosen;
+        for(size_t i=1;i<args.size();++i){
+            if(args[i]=="--desktop-shortcut")desktop=true;
+            else if(args[i]=="--modules"&&i+1<args.size()){
+                std::stringstream list(args[++i]);
+                for(std::string id;std::getline(list,id,',');)if(!id.empty())chosen.insert(id);
+            }else throw std::runtime_error("install-crane takes --desktop-shortcut and --modules a,b");
+        }
+        std::cout<<logged("Installing Crane",[&]{return installCrane(c,desktop,chosen);}).dump(2)<<std::endl;
         return 0;
     }
     if(args[0]=="--uninstall"){   // Settings > Apps > Uninstall

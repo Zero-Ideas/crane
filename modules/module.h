@@ -44,7 +44,7 @@ typedef struct CraneModule {
     uint32_t abi;                /* CRANE_MODULE_ABI */
     uint32_t size;               /* sizeof(CraneModule) */
     const char* id;              /* the feature id in the release set, such as "packages" */
-    const char* title;           /* the top-level menu the desktop opens for it */
+    const char* title;           /* its tab in the desktop (and, for hosts without tabs, its menu) */
     /* 0 on success. On failure lastError explains why and the host must not call anything but lastError. */
     int (*attach)(const CraneHost* host);
     const char* (*lastError)(void);
@@ -54,6 +54,10 @@ typedef struct CraneModule {
      * {"ok":true,"result":...} or nonzero with {"ok":false,"error":"..."}. *result is module-owned. */
     int (*command)(const char* args, const char** result);
     void (*detach)(void);        /* joins the module's threads. The host unloads the library afterwards */
+    /* Appended: the module's page, drawn inside the host's current window when its tab is selected. The host
+     * calls draw every frame as well, for background work and popups. NULL, or absent when size is smaller:
+     * the module only has menu and draw. */
+    void (*page)(void);
 } CraneModule;
 
 typedef const CraneModule* (*CraneModuleEntry)(uint32_t abi);

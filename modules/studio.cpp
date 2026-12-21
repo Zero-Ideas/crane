@@ -130,10 +130,17 @@ struct Studio final:module::Feature {
             if(cmd=="preview")preview=result;
             runner.status=cmd=="build"?"Build verified.":cmd=="validate"?"Project is valid.":cmd=="preview"?"Page preview below.":result.dump();
         }
-        if(!open)return;
+        visible=false;
+        if(!open)return;   // a host without tabs: the floating window
         float em=ui::GetFontSize();
         ui::SetNextWindowSize({46*em,30*em},ImGuiCond_FirstUseEver);
-        if(!ui::Begin("Studio",&open,ImGuiWindowFlags_NoSavedSettings)){ui::End();return;}
+        if(ui::Begin("Studio",&open,ImGuiWindowFlags_NoSavedSettings))body();
+        ui::End();
+    }
+    bool visible=false;   // its tab was drawn this frame
+    void page()override{visible=true;body();}
+    void body(){
+        float em=ui::GetFontSize();
         ui::BeginDisabled(runner.busy());
         if(module::beginSection("Studio")){
             ui::TableNextColumn();
@@ -157,7 +164,6 @@ struct Studio final:module::Feature {
         ui::EndDisabled();
         if(preview.is_object()){ui::SeparatorText("Page preview");module::page(preview);}
         if(!runner.status.empty()){ui::Spacing();line(runner.status);}
-        ui::End();
     }
 };
 }

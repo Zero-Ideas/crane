@@ -112,8 +112,8 @@ struct Desktop {
         if(code==chrome::RestartCrane){restartRequested=true;exiting=true;}
         if(code==chrome::UninstallCrane){uninstallRequested=true;exiting=true;}
     }
-    void drawModules(){
-        for(auto& m:features.loaded)m->api().draw();
+    void drawModules(){for(auto& m:features.loaded)m->api().draw();}
+    void moduleProblems(){
         if(!features.problems.empty()){
             ui::TextDisabled("%s",features.problems.front().c_str());
             if(features.problems.size()>1&&ui::IsItemHovered()){
@@ -250,53 +250,76 @@ struct Desktop {
         if((v.in||v.out)&& !confirm("Close the tunnel? Resumable transfers will pause."))return;
         worker.close();
     }
+    // Opens the launcher's module list. Apply there restarts Crane with the new tabs.
+    void openModules(){
+        if(featureWindow)return;
+        auto base=SDL_GetBasePath();
+        fs::path launch=base?crane::path(base):fs::path{};
+#ifdef _WIN32
+        launch/="CraneLauncher.exe";
+#elif defined(__APPLE__)
+        if(launch.filename().empty())launch=launch.parent_path();
+        if(launch.filename()=="Resources"||launch.filename()=="MacOS")
+            launch=launch.parent_path().parent_path().parent_path();
+        launch/="CraneLauncher";
+#else
+        launch/="CraneLauncher";
+#endif
+        if(!managedLauncher.empty())launch=managedLauncher;
+        auto u=utf8(launch),profile=utf8(managedProfile);
+        // --from-crane tells the launcher that Crane is already running, so Apply asks Crane to restart.
+        const char* args[]={u.c_str(),"--features","--from-crane",nullptr,nullptr,nullptr};
+        if(!profile.empty()){args[1]="--profile";args[2]=profile.c_str();args[3]="--features";args[4]="--from-crane";}
+        if(launch.is_absolute())featureWindow.reset(SDL_CreateProcess(args,false));
+        if(!featureWindow)uiError="Install CraneLauncher from the desktop archive alongside Crane to manage modules.";
+    }
+    // The pages: Home, then one tab per attached module, in catalog order. Ctrl+1..9 switch between them.
+    std::string tab="home",wantTab;
+    std::vector<std::pair<std::string,std::string>> pages(){   // id, title
+        std::vector<std::pair<std::string,std::string>> out{{"home","Home"}};
+        for(auto& m:features.loaded)if(m->hasPage())out.push_back({m->id,m->api().title});
+        return out;
+    }
+    void pageKeys(){
+        auto list=pages();
+        for(int i=0;i<(int)list.size()&&i<9;++i)
+            if(ui::IsKeyChordPressed(ImGuiMod_Ctrl|ImGuiKey(ImGuiKey_1+i)))wantTab=list[i].first;
+    }
     void menu(const View& v){
         if(!ui::BeginMenuBar())return;
         if(ui::BeginMenu("File")){
-            if(ui::MenuItem("Add files..."))add(false);
-            if(ui::MenuItem("Add folder..."))add(true);
+            if(ui::MenuItem("Add files to send..."))add(false);
+            if(ui::MenuItem("Add a folder to send..."))add(true);
             ui::Separator();
-            if(ui::MenuItem("Open Cache"))explore(cache);
-            if(ui::MenuItem("Settings..."))settings=true;
+            if(ui::MenuItem("Open received files"))explore(cache);
             ui::Separator();
             if(ui::MenuItem("Exit"))exiting=true;
             ui::EndMenu();
         }
-        if(ui::BeginMenu("Tunnel")){
-            ui::MenuItem("Send to multiple people...",nullptr,&showGroup);
-            if(ui::MenuItem("Create",nullptr,false,v.phase==View::Idle))connect(false);
-            if(ui::MenuItem("Copy code",nullptr,false,v.phase==View::Waiting))copyCode(v);
-            if(ui::MenuItem("Close tunnel",nullptr,false,v.phase!=View::Idle))disconnect(v);
+        if(ui::BeginMenu("Connection")){
+            if(ui::MenuItem("Invite someone",nullptr,false,v.phase==View::Idle)){wantTab="home";joining=false;connect(false);}
+            if(ui::MenuItem("Copy invite code",nullptr,false,v.phase==View::Waiting))copyCode(v);
+            ui::MenuItem("Send to several people...",nullptr,&showGroup);
+            ui::Separator();
+            if(ui::MenuItem("Disconnect",nullptr,false,v.phase!=View::Idle))disconnect(v);
             ui::EndMenu();
         }
-        for(auto& m:features.loaded)if(ui::BeginMenu(m->api().title)){m->api().menu();ui::EndMenu();}   // one per attached module
+        // Modules built before tabs keep their own menu.
+        for(auto& m:features.loaded)if(!m->hasPage()&&ui::BeginMenu(m->api().title)){m->api().menu();ui::EndMenu();}
         if(ui::BeginMenu("View")){
+            auto list=pages();
+            for(int i=0;i<(int)list.size();++i){
+                char keys[16];snprintf(keys,sizeof keys,"Ctrl+%d",i+1);
+                if(ui::MenuItem(list[i].second.c_str(),i<9?keys:nullptr,tab==list[i].first))wantTab=list[i].first;
+            }
+            ui::Separator();
+            if(ui::MenuItem("Always on top",nullptr,&topmost)){applyTopmost();std::ofstream(home/"always-on-top.txt")<<(topmost?1:0);}
             if(ui::MenuItem("Fullscreen","F11",fullscreen))toggleFullscreen();
             ui::EndMenu();
         }
         if(ui::BeginMenu("Settings")){
             if(ui::MenuItem("Preferences..."))settings=true;
-            if(ui::MenuItem("Features...",nullptr,false,!featureWindow)){   // the launcher installs modules; Crane attaches them
-                auto base=SDL_GetBasePath();
-                fs::path launch=base?crane::path(base):fs::path{};
-#ifdef _WIN32
-                launch/="CraneLauncher.exe";
-#elif defined(__APPLE__)
-                if(launch.filename().empty())launch=launch.parent_path();
-                if(launch.filename()=="Resources"||launch.filename()=="MacOS")
-                    launch=launch.parent_path().parent_path().parent_path();
-                launch/="CraneLauncher";
-#else
-                launch/="CraneLauncher";
-#endif
-                if(!managedLauncher.empty())launch=managedLauncher;
-                auto u=utf8(launch),profile=utf8(managedProfile);
-                // --from-crane tells the launcher that Crane is already running, so Apply asks Crane to restart.
-                const char* args[]={u.c_str(),"--features","--from-crane",nullptr,nullptr,nullptr};
-                if(!profile.empty()){args[1]="--profile";args[2]=profile.c_str();args[3]="--features";args[4]="--from-crane";}
-                if(launch.is_absolute())featureWindow.reset(SDL_CreateProcess(args,false));
-                if(!featureWindow)uiError="Install CraneLauncher from the desktop archive alongside Crane to manage features.";
-            }
+            if(ui::MenuItem("Add or remove modules...",nullptr,false,!featureWindow))openModules();
             ui::EndMenu();
         }
         if(ui::BeginMenu("Help")){
@@ -345,13 +368,6 @@ struct Desktop {
         ui::EndDisabled();
         if(ui::GetContentRegionAvail().x>34*f)ui::SameLine();
         ui::TextDisabled(*broker?"Your own broker":*ice?"Internet and local network, no server needed":"Local network only (no STUN server)");
-        float x=ui::GetWindowContentRegionMax().x-ui::CalcTextSize("Always on top").x-
-                ui::GetFrameHeight()-ui::GetStyle().ItemInnerSpacing.x;
-        if(ui::GetItemRectMax().x+10<x)ui::SameLine(x);
-        if(ui::Checkbox("Always on top",&topmost)){
-            applyTopmost();
-            std::ofstream(home/"always-on-top.txt")<<(topmost?1:0);
-        }
     }
     // Where this side can be reached, as far as the invitation knows.
     void reach(const View& v){
@@ -564,7 +580,30 @@ struct Desktop {
         ui::Begin("Crane",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoMove|
             ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoBringToFrontOnFocus|ImGuiWindowFlags_MenuBar);
         menu(v);
+        pageKeys();
+        moduleProblems();
+        if(ui::BeginTabBar("pages",ImGuiTabBarFlags_FittingPolicyScroll)){
+            for(auto& [id,title]:pages()){
+                ImGuiTabItemFlags flags=wantTab==id?ImGuiTabItemFlags_SetSelected:0;
+                if(!ui::BeginTabItem(title.c_str(),nullptr,flags))continue;
+                tab=id;
+                ui::BeginChild(("page-"+id).c_str(),{0,0},ImGuiChildFlags_None);
+                if(id=="home")homePage(v);
+                else if(auto m=features.find(id))m->api().page();
+                ui::EndChild();
+                ui::EndTabItem();
+            }
+            if(ui::TabItemButton("+",ImGuiTabItemFlags_Trailing|ImGuiTabItemFlags_NoTooltip))openModules();
+            ui::SetItemTooltip("Add or remove modules. Each one adds a tab here.");
+            ui::EndTabBar();
+        }
+        wantTab.clear();
         if(showGroup)groupPanel();
+        drawModules();
+        popups(v);
+        ui::End();
+    }
+    void homePage(const View& v){
         ui::Spacing();
         identity(v);
         ui::Spacing();
@@ -615,7 +654,8 @@ struct Desktop {
         static fs::path last;
         if(last!=v.received){last=v.received;refresh();}
         cacheTable();
-        drawModules();
+    }
+    void popups(const View& v){
         resumePopup(v);
         if(settings){ui::OpenPopup("Settings");settings=false;}
         if(ui::BeginPopupModal("Settings",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
@@ -645,7 +685,6 @@ struct Desktop {
             if(ui::Button("Close"))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
-        ui::End();
     }
 };
 

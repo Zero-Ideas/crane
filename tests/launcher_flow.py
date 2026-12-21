@@ -113,14 +113,20 @@ with tempfile.TemporaryDirectory() as tmp:
     env3 = dict(os.environ, CRANE_INSTALL_DIR=str(target), CRANE_SHORTCUT_DIR=str(links), CRANE_UNINSTALL_SUBKEY=subkey,
                 CRANE_PROBE_OUT=str(root / "args3.txt"))
     try:
-        r = run(app3, profile3, "install-crane", "--desktop-shortcut", env=env3)
+        r = run(app3, profile3, "install-crane", "--desktop-shortcut", "--modules", "studio", env=env3)
         assert r.returncode == 0, r
         done = json.loads(r.stdout)
         assert Path(done["installed"]) == target, done
         assert (target / launcher.name).read_bytes() == launcher.read_bytes()
         manifest = json.loads((app3 / plat / "release.json").read_text())
+        # Crane itself and the chosen module with what it needs (Studio brings Packages); not the others.
         for name, meta in manifest["files"].items():
-            assert hashlib.sha256((target / plat / name).read_bytes()).hexdigest() == meta["sha256"], name
+            if name.startswith("crane_module_") and not any(k in name for k in ("studio", "packages")):
+                assert not (target / plat / name).exists(), name
+            else:
+                assert hashlib.sha256((target / plat / name).read_bytes()).hexdigest() == meta["sha256"], name
+        chosen = json.loads((profile3 / "features.json").read_text())
+        assert {"studio", "packages"} <= set(chosen["installed"]) and "networks" not in chosen["installed"], chosen
         if os.name == "nt":
             import winreg
             assert (links / "Start Menu" / "Crane.lnk").exists() and (links / "Desktop" / "Crane.lnk").exists()

@@ -59,10 +59,18 @@ struct Panel {
         status=!mode.message.empty()?mode.message:mode.fromCrane?"Change the modules Crane loads. Apply changes restarts Crane with them.":
                "Choose the modules you want, then Apply changes, or just Launch Crane. Next time Crane starts directly.";
         askUninstall=mode.uninstall;
-        if(!inInstallFolder&&!mode.fromCrane&&mode.message.empty())
-            status="Tick the modules you want; they are installed with Crane.";
+        if(firstInstall()&&mode.message.empty())status.clear();
         try{if(!c.sync().empty()){profile=c.store.load();selected=profile.requested;}}catch(const std::exception&){}
         startCheck();
+    }
+    // Not installed yet: this screen is the installer, and modules are chosen before anything is downloaded.
+    bool firstInstall(){return !inInstallFolder&&!mode.fromCrane;}
+    // Sent on its own: no Crane on this computer yet, everything comes from the channel.
+    bool bare(){return offered.components.empty()&&version()=="unknown";}
+    // A module's own download size from the last release check, or 0 when not known yet.
+    uint64_t moduleBytes(const char* id){
+        if(!offer.is_object()||!offer.contains("sizes"))return 0;
+        return offer["sizes"]["modules"].value(id,uint64_t(0));
     }
     bool hasChannel(){return installed.value("channel",json()).is_string();}
     std::string version(){return installed.value("version",json()).is_string()?installed["version"].get<std::string>():"unknown";}
@@ -131,7 +139,8 @@ struct Panel {
                 status=result["changed"]?"Modules updated. Starting Crane...":"Nothing changed. Starting Crane...";
                 launch(result["changed"]?chrome::RestartCrane:0);
             }else if(kind=="install"){
-                // The installed launcher takes over: it shows this screen once, then starts Crane from now on.
+                // The installed launcher takes over and starts Crane with the chosen modules straight away.
+                markSeen(c.home);
                 auto why=startInstalled(mode.customProfile?c.home:c.engineHome,mode.customProfile);
                 if(!why.empty()){status=why;return;}
                 frame.closeRequested=true;
@@ -188,51 +197,76 @@ struct Panel {
         return go;
     }
     void launchButton(){
-        if(!inInstallFolder&&!mode.fromCrane){
-            bool bare=offered.components.empty();   // sent on its own: everything comes from the channel
-            if(bigButton(bare?"Download and install Crane":"Install Crane"))
-                runAsync([this]{installCrane(c,desktopIcon);return json{{"kind","install"}};},"Installing Crane");
+        if(firstInstall()){
+            ui::SeparatorText("2. Install");
+            std::string label=bare()?"Download and install Crane":"Install Crane";
+            if(offer.is_object()&&offer.contains("sizes")&&bare()){
+                uint64_t total=offer["sizes"].value("crane",uint64_t(0));
+                for(auto& id:withDependencies(selected))total+=moduleBytes(id.c_str());
+                label+="  ("+release::byteText(total)+")";
+            }
+            if(bigButton(label.c_str())){
+                auto chosen=selected;
+                runAsync([this,chosen]{installCrane(c,desktopIcon,chosen);return json{{"kind","install"}};},"Installing Crane");
+            }
             ui::TextDisabled("Gets the newest Crane%s, checks its signatures and installs it to %s for you only. No administrator rights needed.",
                              hasChannel()?" from GitHub":"",utf8(installDir()).c_str());
             ui::Checkbox("Desktop shortcut",&desktopIcon);
             ui::SameLine();ui::TextDisabled("A Start menu shortcut and a Settings > Apps entry are always added.");
-            if(ui::SmallButton("Run without installing"))launch();
+            if(!bare()&&ui::SmallButton("Run without installing"))launch();
             return;
         }
         if(bigButton(mode.fromCrane?"Back to Crane":"Launch Crane"))launch();
         if(!mode.fromCrane)ui::TextDisabled("Starts Crane with the modules marked Active below.");
     }
     void featuresSection(){
-        ui::SeparatorText("Modules");
-        ui::TextDisabled("Each module adds a menu to Crane. Removing one keeps its files and settings.");
+        bool installing=firstInstall();
+        ui::SeparatorText(installing?"1. Choose modules":"Modules");
+        note(installing?"Crane sends files on its own. Each module you tick adds a tab to Crane, and only ticked modules are "
+                        "downloaded. You can add or remove them later from Crane's Settings menu.":
+                        "Each module adds a tab to Crane. Removing one keeps its files and settings.");
         float em=ui::GetFontSize();
+        auto needed=withDependencies(selected);
+        bool any=false;
         if(ui::BeginTable("Modules",3,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg|ImGuiTableFlags_Resizable)){
             ui::TableSetupColumn("Module",ImGuiTableColumnFlags_WidthFixed,11*em);
-            ui::TableSetupColumn("Adds",ImGuiTableColumnFlags_WidthStretch);
-            ui::TableSetupColumn("State",ImGuiTableColumnFlags_WidthFixed,9*em);
+            ui::TableSetupColumn("What it adds",ImGuiTableColumnFlags_WidthStretch);
+            ui::TableSetupColumn(installing?"Download":"State",ImGuiTableColumnFlags_WidthFixed,9*em);
             ui::TableHeadersRow();
-            if(offered.components.empty()){
-                ui::TableNextColumn();ui::TextDisabled("Modules appear here once Crane is installed or downloaded.");
-            }
             for(auto& b:modules::catalog){
-                auto it=offered.components.find(b.id);
-                if(it==offered.components.end())continue;
+                // Before installing, every module this Crane knows; afterwards, those the installed release offers.
+                if(!installing&&!offered.components.count(b.id))continue;
+                any=true;
                 ui::PushID(b.id);ui::TableNextRow();ui::TableNextColumn();
-                bool on=selected.count(b.id);
+                bool on=needed.count(b.id),forced=on&&!selected.count(b.id);
+                ui::BeginDisabled(forced);
                 if(ui::Checkbox(b.title,&on)){if(on)selected.insert(b.id);else selected.erase(b.id);}
+                ui::EndDisabled();
                 ui::TableNextColumn();ui::TextUnformatted(b.grant);
-                if(*b.requires_){ui::SameLine();ui::TextDisabled("needs %s",modules::bundled(b.requires_)->title);}
+                if(forced){
+                    for(auto& id:selected)if(auto m=modules::bundled(id);m&&std::string(m->requires_)==b.id){
+                        ui::SameLine();ui::TextDisabled("(needed by %s)",m->title);break;
+                    }
+                }else if(*b.requires_){ui::SameLine();ui::TextDisabled("(also adds %s)",modules::bundled(b.requires_)->title);}
                 ui::TableNextColumn();
-                if(enabled(b.id))ui::TextUnformatted(profile.requested.count(b.id)?"Active":"Active (needed)");
+                if(installing){
+                    auto bytes=moduleBytes(b.id);
+                    if(!modules::providesLibrary(b))ui::TextDisabled("included");
+                    else if(bytes)ui::TextUnformatted(release::byteText(bytes).c_str());
+                    else ui::TextDisabled("-");
+                }else if(enabled(b.id))ui::TextUnformatted(profile.requested.count(b.id)?"Active":"Active (needed)");
                 else ui::TextDisabled("%s",profile.installed.count(b.id)?"Disabled":"Not installed");
                 ui::PopID();
             }
+            if(!any){ui::TableNextColumn();ui::TextDisabled("This Crane offers no modules.");}
             ui::EndTable();
         }
+        if(installing)return;   // the install button applies the choice
         // What Apply changes will do, worked out from the checkboxes. Dependencies are added on apply.
+        auto title=[](const std::string& id){auto b=modules::bundled(id.c_str());return std::string(b?b->title:id.c_str());};
         std::string add,remove;
-        for(auto& id:selected)if(!profile.requested.count(id))add+=(add.empty()?"":", ")+std::string(modules::bundled(id.c_str())?modules::bundled(id.c_str())->title:id.c_str());
-        for(auto& id:profile.requested)if(!selected.count(id))remove+=(remove.empty()?"":", ")+std::string(modules::bundled(id.c_str())?modules::bundled(id.c_str())->title:id.c_str());
+        for(auto& id:selected)if(!profile.requested.count(id))add+=(add.empty()?"":", ")+title(id);
+        for(auto& id:profile.requested)if(!selected.count(id))remove+=(remove.empty()?"":", ")+title(id);
         bool changed=!add.empty()||!remove.empty();
         ui::BeginDisabled(!changed);
         if(ui::Button("Apply changes"))apply();
@@ -241,7 +275,7 @@ struct Panel {
         if(!changed)ui::TextDisabled("Tick or clear modules to change them.");
         else{
             std::string what=(add.empty()?"":"Add "+add)+(!add.empty()&&!remove.empty()?"; ":"")+(remove.empty()?"":"Remove "+remove);
-            ui::TextDisabled("%s, then %s Crane.",what.c_str(),mode.fromCrane?"restart":"start");
+            ui::TextDisabled("%s, then %s Crane. New modules are downloaded if needed.",what.c_str(),mode.fromCrane?"restart":"start");
         }
     }
     void maintenanceSection(){
@@ -258,7 +292,7 @@ struct Panel {
             ui::BeginDisabled(checking.valid());
             if(ui::Button("Check for updates"))startCheck();
             ui::EndDisabled();
-            if(offer.is_object()&&offer.value("update",false)){
+            if(!bare()&&offer.is_object()&&offer.value("update",false)){
                 ui::SameLine();
                 std::string label="Download "+offer["available"].get<std::string>()+" and restart";
                 if(ui::Button(label.c_str()))runAsync([this]{c.run({"release-download"});return json{{"kind","download"}};},"Updating Crane");
@@ -344,15 +378,15 @@ struct Panel {
         menu(window);
         ui::Spacing();
         ui::BeginDisabled(pending.valid());
+        if(firstInstall()){featuresSection();ui::Spacing();}   // installing: choose first, then install
         launchButton();
         ui::Spacing();
-        ui::TextWrapped("%s",status.c_str());
+        if(!status.empty())ui::TextWrapped("%s",status.c_str());
         ui::EndDisabled();
         progress_ui::panel(progress,utf8(logFile()));   // never greyed out: it is what you watch while you wait
         ui::BeginDisabled(pending.valid());
         ui::Spacing();
-        featuresSection();
-        ui::Spacing();
+        if(!firstInstall()){featuresSection();ui::Spacing();}
         maintenanceSection();
         ui::Spacing();
         uninstallSection();

@@ -233,7 +233,7 @@ struct Networks final:module::Feature {
         if(ui::MenuItem("List local replicas",nullptr,false,!runner.busy())){open=true;runner.send({"network-list"});}
     }
     void draw()override{
-        if(open&&!listed&&!runner.busy()){listed=true;runner.send({"network-list"});}
+        if((open||visible)&&!listed&&!runner.busy()){listed=true;runner.send({"network-list"});}
         json result;
         if(runner.poll(result)){
             auto& cmd=runner.sent.front();
@@ -246,10 +246,17 @@ struct Networks final:module::Feature {
                 if(cmd=="network-create"||cmd=="network-join"||cmd=="network-accept")listed=false;
             }
         }
-        if(!open)return;
+        visible=false;
+        if(!open)return;   // a host without tabs: the floating window
         float em=ui::GetFontSize();
         ui::SetNextWindowSize({48*em,36*em},ImGuiCond_FirstUseEver);
-        if(!ui::Begin("Networks",&open,ImGuiWindowFlags_NoSavedSettings)){ui::End();return;}
+        if(ui::Begin("Networks",&open,ImGuiWindowFlags_NoSavedSettings))body();
+        ui::End();
+    }
+    bool visible=false;   // its tab was drawn this frame
+    void page()override{visible=true;body();}
+    void body(){
+        float em=ui::GetFontSize();
         ui::BeginDisabled(runner.busy());
         ui::SeparatorText("Local replicas");
         if(list.is_array()&&!list.empty())for(auto& n:list){
@@ -339,7 +346,6 @@ struct Networks final:module::Feature {
                 }
         }
         if(!runner.status.empty()){ui::Spacing();line(runner.status);}
-        ui::End();
     }
 };
 }

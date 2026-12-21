@@ -101,6 +101,8 @@ class Library {
 public:
     std::string id,sha256;
     const CraneModule& api() const {return *api_;}
+    // Modules built with page draw into a tab of the desktop; older ones keep their menu and windows.
+    bool hasPage() const {return api_->size>=offsetof(CraneModule,page)+sizeof(api_->page)&&api_->page;}
     // Verifies the bytes against the record while holding the file against writers, then loads and attaches it.
     Library(const Record& r,const CraneHost& host):id(r.id),sha256(r.sha256){
         auto name=r.library.filename().string();
@@ -123,7 +125,7 @@ public:
         try{
             if(!entry)throw std::runtime_error(name+" is not a Crane module");
             api_=entry(CRANE_MODULE_ABI);
-            if(!api_||api_->abi!=CRANE_MODULE_ABI||api_->size<sizeof(CraneModule)||!api_->id||r.id!=api_->id)
+            if(!api_||api_->abi!=CRANE_MODULE_ABI||api_->size<offsetof(CraneModule,page)||!api_->id||r.id!=api_->id)
                 throw std::runtime_error(name+" needs a different Crane version");
             if(api_->attach(&host)!=0)throw std::runtime_error(std::string(api_->title)+": "+api_->lastError());
             attached=true;
