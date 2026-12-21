@@ -1,0 +1,7 @@
+# Development reference only. Tested with CPython 3.13 on Windows x64.
+tuf==7.0.1
+securesystemslib==1.6.0
+cryptography==51.0.1
+urllib3==2.8.1
+cffi==2.1.1
+pycparser==3.12

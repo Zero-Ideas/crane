@@ -1,0 +1,17 @@
+{
+  "note": "Each capability this work adds, with who owns it, its version, what it may touch, the tests that exercise it and what happens when it is removed.",
+  "capabilities": [
+    {"id": "crane.engine.ipc", "owner": "engine/", "version": "1.0", "permissions": ["profile state", "local pipe or socket for the current user"], "tests": ["engine_ipc", "cli_end_to_end"], "removal": "Desktop and CLI fall back to in-process access. No data is removed."},
+    {"id": "crane.engine.hub", "owner": "engine/", "version": "1.0", "permissions": ["several peer sessions", "job journal"], "tests": ["hub_fanout"], "removal": "One-to-one transfers keep working unchanged."},
+    {"id": "crane.release.tuf", "owner": "release/tuf/", "version": "1.0", "permissions": ["trust store for one repository identity"], "tests": ["tuf_native", "tuf_reference_replay"], "removal": "No updates or packages can be verified. Installed software keeps running."},
+    {"id": "crane.release.reader", "owner": "release/", "version": "1.0", "permissions": ["read verified metadata", "staging folder"], "tests": ["release_pipeline", "update_end_to_end"], "removal": "Same as crane.release.tuf."},
+    {"id": "crane.launcher.slots", "owner": "launcher/", "version": "1.0", "permissions": ["installation folder"], "tests": ["launcher_slots", "update_end_to_end"], "removal": "The portable executable runs as before. Profile data is outside every slot and is kept."},
+    {"id": "crane.features.planner", "owner": "features/", "version": "1.0", "permissions": ["features.json in the profile"], "tests": ["features_planner"], "removal": "No optional modules can be added or removed. Core is unaffected."},
+    {"id": "crane.packages.store", "owner": "packages/", "version": "1.0", "permissions": ["application folder", "per-application data folder"], "tests": ["packages_install"], "removal": "Applications stay on disk and runnable. Receipts and data are kept."},
+    {"id": "crane.packages.library", "owner": "packages/", "version": "1.0", "permissions": ["subscriptions file", "start reviewed applications"], "tests": ["studio_end_to_end"], "removal": "Subscriptions stop. Installed applications are unaffected."},
+    {"id": "crane.studio", "owner": "studio/", "version": "1.0", "permissions": ["read a project folder", "signing keys outside the project"], "tests": ["studio_end_to_end"], "removal": "No publishing. Nothing on a user's machine depends on it."},
+    {"id": "crane.networks.replica", "owner": "networks/", "version": "1.0", "permissions": ["network replica in the profile"], "tests": ["networks_replica"], "removal": "Membership lapses at the checkpoint. Installed apps and cached history remain."},
+    {"id": "crane.distribution.swarm", "owner": "distribution/", "version": "1.0", "permissions": ["read from permitted sources", "serve chunks only with explicit consent"], "tests": ["mixed_distribution"], "removal": "Downloads use a single permitted source. Seeding stops."},
+    {"id": "crane.host.background", "owner": "host/", "version": "1.0", "permissions": ["run without a window", "no admin credential"], "tests": ["background_host"], "removal": "The app behaves as the portable desktop. Jobs persist in the journal."}
+  ]
+}

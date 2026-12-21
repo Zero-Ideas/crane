@@ -1,0 +1,87 @@
+# Proposed Crane publisher input. Fictional example, no live endpoints or keys.
+schema = 1
+[package]
+id = "studio.atlas"
+name = "Atlas"
+version = "2.4.0"
+publisher = "studio"
+license = "MIT"
+minimum_client = "1.0.0"
+
+[release]
+branch = "beta"
+notes = "Preview of the new editor."
+visibility = "public"
+sources = ["github", "peers"]
+allow_redistribution = true
+
+[github]
+repository = "example/atlas"
+tag = "v2.4.0"
+
+[install]
+kind = "portable"
+entry = "Atlas"
+shortcuts = ["applications"]
+preserve = ["user-data"]
+
+[[artifact]]
+os = "windows"
+arch = "x64"
+min_os = "10.0.19045"
+file = "dist/Atlas-Windows-x64.zip"
+entry = "Atlas.exe"
+
+[[artifact]]
+os = "windows"
+arch = "arm64"
+min_os = "10.0.22621"
+file = "dist/Atlas-Windows-arm64.zip"
+entry = "Atlas.exe"
+
+[[artifact]]
+os = "macos"
+arch = "universal"
+min_os = "13.0"
+file = "dist/Atlas-macOS-universal.tar.gz"
+entry = "Atlas.app"
+
+[[artifact]]
+os = "linux"
+arch = "x64"
+libc = "glibc"
+min_libc = "2.35"
+file = "dist/Atlas-Linux-x64.tar.gz"
+
+[[artifact]]
+os = "linux"
+arch = "arm64"
+libc = "glibc"
+min_libc = "2.35"
+file = "dist/Atlas-Linux-arm64.tar.gz"
+
+# Crane Studio · package page and launch behavior
+[page]
+summary = "Draw maps, trace routes and plan your next expedition."
+about = "Atlas is a desktop cartography workspace. Draw terrain, annotate trails and export print-ready maps. Your projects and downloaded tiles stay on your device."
+accent = "lagoon"
+artwork = "ridge"
+highlights = ["Offline maps", "Layer editing", "SVG export"]
+documentation = "https://example.org/atlas/docs"
+support = "https://example.org/atlas/support"
+
+[launch]
+kind = "application"
+# Resolve the selected artifact's entry, falling back to install.entry.
+target = "installed-entry"
+default_profile = "standard"
+
+[[launch.profile]]
+id = "standard"
+label = "Standard"
+args = []
+
+[[launch.profile]]
+id = "safe"
+label = "Safe mode"
+args = ["--safe-mode"]

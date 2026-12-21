@@ -1,0 +1,25 @@
+<section id="delivery-demo">
+<div class="eyebrow">Interactive example · Delivery group tx_42</div>
+<h3>One job, several paths</h3>
+<p>Alex can connect directly. Bea declined. Chen saved 62% before disconnecting and needs a relay to reach the sender. A nearby seed can reach both directly. Try taking the sender offline, then disabling GitHub and the seed.</p>
+<form id="delivery">
+<label>Content<select id="kind"><option>Signed package · same build</option><option>Private folder</option></select></label>
+<label>Sender<select id="sender"><option>Online</option><option>Offline</option></select></label>
+<fieldset><legend>Available sources</legend>
+<label><input type="checkbox" id="origin" checked> Original sender</label>
+<label><input type="checkbox" id="seed" checked> Authorized package seed</label>
+<label><input type="checkbox" id="mirror" checked> GitHub release</label>
+<label><input type="checkbox" id="mailbox"> Approved encrypted mailbox copy</label>
+</fieldset>
+<fieldset><legend>Allowed peer routes</legend>
+<label><input type="checkbox" id="direct" checked> Direct connection</label>
+<label><input type="checkbox" id="relay" checked> TURN relay</label>
+<small>Web downloads use HTTPS independently. Private folders exclude GitHub and package seeds.</small>
+</fieldset>
+<label>Chen’s device<select id="recipient"><option>Online</option><option>Offline</option><option>Access revoked</option></select></label>
+<label>Chen’s resume choice<select id="consent"><option>Accept</option><option>Ask me later</option><option>Deny</option></select></label>
+<label>Chen’s integrity check<select id="integrity"><option>All checks pass</option><option>Invalid signature</option><option>One bad source</option><option>Wrong final hash</option></select></label>
+</form>
+<output aria-live="polite"><b id="summary"></b><div id="alexRow"></div><div>Bea · Declined · No bytes sent</div><div id="chenRow"></div><span id="reason"></span></output>
+<small>Simulated completion using up to three sources per recipient, with a fourth on standby. Each approved copy contains every chunk. Changing controls recalculates the scenario.</small>
+</section>

@@ -1,0 +1,12 @@
+﻿/build/
+/deps/
+/.venv-tuf/
+*.ini
+
+# Local build and test residue
+/a.out
+/build-output.txt
+__pycache__/
+*.py[cod]
+.pytest_cache/
+

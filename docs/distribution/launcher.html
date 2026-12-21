@@ -1,0 +1,20 @@
+<section id="features" class="launcher">
+<div class="eyebrow">Try the launcher · Offline design prototype</div>
+<div class="crumbs"><strong>Crane</strong><span>Settings &nbsp;›&nbsp; Features</span></div>
+<h3>Choose what Crane runs</h3>
+<p>Core stays installed. Try selecting Peer distribution, then review the dependency and permissions. No files are changed.</p>
+<div class="coreline">Core <span>Included · Send, receive, resume and verify</span></div>
+<div id="options"></div>
+<div class="lsummary" id="preview" aria-live="polite"></div>
+<div class="actions"><button id="review">Review changes</button><button id="reset" class="secondary">Reset example</button></div>
+<div id="confirm" hidden>
+<h4 tabindex="-1" id="reviewTitle">Review changes</h4>
+<div id="changes"></div>
+<label for="fault">Simulated condition</label>
+<select id="fault"><option value="ok">Normal</option><option value="offline">Offline · download required</option><option value="busy">Removing a busy component</option><option value="bad">Damaged download</option><option value="crash">New component fails startup</option><option value="stale">Another window changed the profile</option></select>
+<div class="actions"><button id="apply">Apply in demo</button><button id="back" class="secondary">Edit selection</button></div>
+</div>
+<div id="outcome" role="status"></div>
+<details><summary>Developer view · plan and equivalent command</summary><pre id="trace"></pre></details>
+<small>Sample sizes in MiB. This model has a fixed catalog. “Waiting” is simulated. Retry manually with Normal or reset the example.</small>
+</section>

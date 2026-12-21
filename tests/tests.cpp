@@ -1,0 +1,274 @@
+#include "cache.hpp"
+#include <iostream>
+#include <fstream>
+#include <thread>
+#include <future>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <spawn.h>
+#include <unistd.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
+using namespace crane;
+
+// Independent processes share just the invite through the child's stdin.
+static int guestProcess(){
+    std::string code;std::getline(std::cin,code);
+    auto home=fs::canonical(fs::temp_directory_path())/("CraneReceiver-"+std::to_string(randombytes_random()));
+    require(fs::create_directory(home),"test home");
+    Peer peer(home);
+    peer.start({"Receiver"},code);
+    auto limit=Clock::now()+20s;
+    while(Clock::now()<limit){
+        peer.tick();
+        if(peer.view.in.pending)peer.accept();
+        if(!peer.view.received.empty() && peer.view.phase==View::Idle){
+            std::string data;
+            std::ifstream(peer.view.received/"proof.txt")>>data;
+            require(data=="proof","incorrect transfer");
+            fs::remove_all(home);return 0;
+        }
+        if(!peer.view.error.empty())throw std::runtime_error(peer.view.error);
+        std::this_thread::sleep_for(2ms);
+    }
+    return 1;
+}
+static void twoProcesses(const fs::path& base,char* executable){
+    Peer peer(base);
+    peer.start({"Sender","","","127.0.0.1"});
+    std::ofstream(base/"proof.txt")<<"proof";
+    auto invite=peer.view.code+"\n";
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{sizeof sa,nullptr,TRUE};
+    HANDLE r,w;require(CreatePipe(&r,&w,&sa,0),"test pipe");
+    SetHandleInformation(w,HANDLE_FLAG_INHERIT,0);
+    wchar_t exe[32768];GetModuleFileNameW(nullptr,exe,32768);
+    STARTUPINFOW si{sizeof si};si.dwFlags=STARTF_USESTDHANDLES;
+    si.hStdInput=r;si.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE);si.hStdError=GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    wchar_t args[]=L"crane_tests --guest";
+    require(CreateProcessW(exe,args,nullptr,nullptr,TRUE,0,nullptr,nullptr,&si,&pi),"create guest");
+    CloseHandle(pi.hThread);CloseHandle(r);
+    DWORD written;
+    WriteFile(w,invite.data(),(DWORD)invite.size(),&written,nullptr);CloseHandle(w);
+#else
+    int ends[2];
+    require(pipe(ends)==0,"test pipe");
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions,ends[0],STDIN_FILENO);
+    posix_spawn_file_actions_addclose(&actions,ends[0]);
+    posix_spawn_file_actions_addclose(&actions,ends[1]);
+    char arg[]="--guest";
+    char* args[]={executable,arg,nullptr};
+    pid_t child;
+    require(posix_spawnp(&child,executable,&actions,nullptr,args,environ)==0,"create guest");
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[0]);
+    require(write(ends[1],invite.data(),invite.size())==(ssize_t)invite.size(),"send invite");
+    close(ends[1]);
+#endif
+    bool sent=false;
+    auto limit=Clock::now()+20s;
+    while(Clock::now()<limit){
+        peer.tick();
+        if(peer.view.phase==View::Approval)peer.approve();
+        if(peer.view.phase==View::Online){
+            if(!sent){peer.offer({base/"proof.txt"});sent=true;}
+            else if(!peer.view.out)break;
+        }
+        if(peer.view.phase==View::Idle)break;
+        std::this_thread::sleep_for(2ms);
+    }
+    bool committed=peer.view.notice=="Delivered and verified";
+    peer.close();
+#ifdef _WIN32
+    DWORD rc=1;
+    WaitForSingleObject(pi.hProcess,22000);GetExitCodeProcess(pi.hProcess,&rc);CloseHandle(pi.hProcess);
+#else
+    int rc=1;
+    require(waitpid(child,&rc,0)==child,"wait for guest");
+#endif
+    require(committed && rc==0,"two-process test failed");
+    std::cout<<"Two-process transfer OK"<<std::endl;
+}
+static void recovery(const fs::path& base,std::string mode){
+    Peer a(base/"sender"),b(base/(mode=="other"?"unrelated":"receiver"));
+    auto wait=[&](auto pred){
+        auto limit=Clock::now()+25s;
+        while(!pred()){
+            a.tick();b.tick();
+            require(a.view.error.empty(),a.view.error.c_str());
+            require(b.view.error.empty(),b.view.error.c_str());
+            require(Clock::now()<limit,"resume timed out");
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    a.start({"Alice","","","127.0.0.1"});
+    wait([&]{return a.view.phase==View::Waiting;});
+    b.start({"Bob"},a.view.code);
+    wait([&]{return a.view.phase==View::Approval;});
+    a.approve();wait([&]{return a.view.phase==View::Online&&b.view.phase==View::Online;});
+    if(mode=="interrupt"){
+        a.offer({base/"first.txt",base/"folder"});
+        wait([&]{return b.view.in.pending;});
+        b.accept(base/"dest");
+        wait([&]{return b.view.in.done>1024*1024;});
+        require(b.view.in.done<b.view.in.total,"test must interrupt mid-file");
+        std::cout<<"Interrupted after "<<b.view.in.done<<std::endl;
+        std::_Exit(42); // Simulate process loss without destructors or a final checkpoint.
+    }
+    if(mode=="other"){
+        for(int i=0;i<100;++i){a.tick();b.tick();std::this_thread::sleep_for(1ms);}
+        require(!a.view.out&&!b.view.in,"disclosed to unrelated peer");
+        return;
+    }
+    wait([&]{return a.view.out.resume;});
+    require(!b.view.in,"sent without sender approval");
+    if(mode=="deny-send"){
+        a.cancel(false);
+        wait([&]{return fs::is_empty(base/"receiver"/"Resume");});
+        return;
+    }
+    a.resume(false);
+    wait([&]{return b.view.in.resume;});
+    auto saved=b.view.in.reused;
+    require(saved>1024*1024&&!a.view.out.done,"received without approval");
+    if(mode=="deny"){
+        b.cancel(true);wait([&]{return !a.view.out;});
+        return;
+    }
+    b.resume(true);
+    if(mode=="damaged"){
+        auto deadline=Clock::now()+20s;
+        while(a.view.out||b.view.in){
+            a.tick();b.tick();
+            require(Clock::now()<deadline,"corruption check timed out");
+        }
+        require(a.view.error.starts_with("Saved bytes differ")&&b.view.received.empty(),"damaged file was published");
+        return;
+    }
+    bool reused=false;
+    wait([&]{
+        if(a.view.out.reused==saved)reused=true;
+        return !a.view.out&&!b.view.in;
+    });
+    require(reused&&b.view.received.parent_path()==base/"dest"&&!a.view.sentReceipt.empty(),"resume failed");
+    std::cout<<"Reused "<<saved<<" bytes"<<std::endl;
+}
+
+int main(int argc,char** argv){
+    if(sodium_init()<0)return 1;
+    rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();
+    int result=0;
+    try{
+        if(argc==4&&std::string(argv[1])=="--recovery"){
+            recovery(fs::canonical(fs::path(argv[2])),argv[3]);rtcCleanup();return 0;
+        }
+        if(argc>1 && std::string(argv[1])=="--guest"){
+            auto rc=guestProcess();rtcCleanup();return rc;
+        }
+        for(auto name:{"..","../x","file:stream","x/NUL.txt","con .com","x/","C:/p","//host","x\\p","abc.","x//y","x/LPT1"})
+            require(!safePath(name),"unsafe path accepted");
+        require(!safePath("bad\\xff")&&!safePath("bad\\u202e.txt"),"invalid Unicode accepted");
+        require(safePath("foo/hello world.txt"),"normal path rejected");
+        auto base=fs::canonical(fs::temp_directory_path())/("CraneTest-"+std::to_string(randombytes_random()));
+        require(fs::create_directory(base),"cannot create test folder");
+        auto folder=base/path("Test \u6771"),file=folder/"data.bin";
+        fs::create_directories(folder/"empty");
+        std::string bytes(10*1024*1024+121,0);
+        randombytes_buf(bytes.data(),bytes.size());
+        std::ofstream(file,std::ios::binary).write(bytes.data(),bytes.size());
+        std::ofstream(folder/"zero");
+        for(int i=0;i<450;++i)std::ofstream(folder/("small-"+std::to_string(i)+".txt"))<<i;
+        std::ofstream(base/"reply.txt")<<"hello";
+        Config host{"Alice",argc>1?argv[1]:"","","127.0.0.1"},guest{"Bob",host.broker};
+        Peer a(base/"a"),b(base/"b");
+        auto wait=[&](auto pred){
+            auto deadline=Clock::now()+25s;
+            for(;;){
+                a.tick();b.tick();
+                if(!a.view.error.empty())throw std::runtime_error("A: "+a.view.error);
+                if(!b.view.error.empty())throw std::runtime_error("B: "+b.view.error);
+                if(pred())return;
+                require(Clock::now()<deadline,"timed out");
+                std::this_thread::sleep_for(1ms);
+            }
+        };
+        a.start(host);wait([&]{return a.view.phase==View::Waiting;});
+        std::string invite=a.view.code;
+        require(invite.find_first_of("#:")==std::string::npos,"combined address and code");
+        if(host.broker.empty())require(invite.size()==30 && a.view.endpoint.starts_with("127.0.0.1:"),"LAN code");
+        else require(invite.size()==22,"broker code");
+        b.start(guest,invite);wait([&]{return a.view.phase==View::Approval;});
+        require(a.view.peer=="Bob","bad display name");
+        a.approve();wait([&]{return a.view.phase==View::Online&&b.view.phase==View::Online;});
+        require(b.view.peer=="Alice" && a.view.code.empty(),"session not sealed");
+        std::cout<<"Connected: "<<a.view.route<<std::endl;
+        a.offer({folder});b.offer({base/"reply.txt"});
+        wait([&]{return b.view.in.pending&&a.view.in.pending;});
+        require(b.view.in.entries==454 && !fs::exists(base/"b"),"bad manifest or unsolicited writes");
+        const auto& items=*b.view.in.items;
+        require(items.size()==454&&items.front().folder&&a.view.in.items->front().bytes==5,"offer contents");
+        require(std::any_of(items.begin(),items.end(),[&](auto& item){
+            return item.path.ends_with("data.bin")&&!item.folder&&item.bytes==bytes.size();
+        }),"incoming file size");
+        b.accept();a.accept(base);
+        bool reported=false,receivedBytes=false;
+        wait([&]{
+            if(b.view.in.done && b.view.in.done<b.view.in.total)receivedBytes=true;
+            if(a.view.out.confirmed && a.view.out.confirmed<a.view.out.total){
+                require(a.view.out.confirmed<=a.view.out.done,"impossible progress");
+                reported=true;
+            }
+            return !b.view.in&&!a.view.out&&!a.view.in&&!b.view.out;
+        });
+        require(reported && receivedBytes && !a.view.sentReceipt.empty() && !a.view.receivedReceipt.empty() &&
+                !b.view.sentReceipt.empty() && !b.view.receivedReceipt.empty(),"missing progress");
+        std::cout<<"Both progress counters and both delivery receipts OK"<<std::endl;
+        auto received=b.view.received/folder.filename();
+        std::ifstream saved(received/"data.bin",std::ios::binary);
+        std::string check(bytes.size(),0);
+        saved.read(check.data(),check.size());saved.close();
+        require(check==bytes&&fs::file_size(received/"zero")==0&&fs::is_empty(received/"empty")&&
+                fs::exists(a.view.received/"reply.txt")&&fs::exists(received/"small-449.txt"),"bad files");
+#ifndef _WIN32
+        require((fs::status(received/"data.bin").permissions() &
+                 (fs::perms::owner_exec|fs::perms::group_all|fs::perms::others_all))==fs::perms::none,
+                 "received file permissions");
+        fs::create_directory_symlink(base,b.view.received/"link");
+#endif
+        std::cout<<"Folder, empty files, binary, Unicode, bidirectional transfer OK"<<std::endl;
+        auto first=b.view.received;
+        a.offer({base/"reply.txt"});wait([&]{return b.view.in.pending;});
+        b.accept();wait([&]{return !a.view.out&&!b.view.in;});
+        auto root=base/"b"/"Cache"/"Received";
+        fs::create_directory(root/".crane-part-test");
+        std::vector<Delivery> history;
+        require(first!=b.view.received&&readCache(root,history)&&history.size()==2,"cache delivery folders");
+        for(auto& d:history){
+            d.load();
+            require(d.complete,"incomplete cache listing");
+            if(d.dir==first)require(d.entries.size()==454&&d.files==452,"nested cache listing");
+            else require(d.dir==b.view.received&&d.files==1&&d.entries.front().name=="reply.txt"&&
+                         d.entries.front().type==".txt"&&d.bytes==5,"single file cache listing");
+        }
+        a.offer({file});wait([&]{return b.view.in.pending;});
+        b.cancel(true);wait([&]{return !a.view.out;});
+        a.offer({file});wait([&]{return b.view.in.pending;});
+        b.accept();wait([&]{return b.view.in.done>0;});
+        b.cancel(true);wait([&]{return !a.view.out;});
+        a.close();
+        for(int i=0;i<5000 && b.view.phase!=View::Idle;i++){b.tick();std::this_thread::sleep_for(1ms);}
+        require(b.view.phase==View::Idle && fs::exists(received/"zero"),"disconnect or retention failed");
+        b.start(guest,invite);
+        for(int i=0;i<5000 && b.view.phase!=View::Idle;i++){b.tick();std::this_thread::sleep_for(1ms);}
+        require(b.view.phase==View::Idle,"expired invite");
+        std::cout<<"Decline, cancellation, disconnect, retention, expired code OK"<<std::endl;
+        twoProcesses(base,argv[0]);
+        fs::remove_all(base);
+    }catch(std::exception& e){std::cerr<<e.what()<<std::endl;result=1;}
+    rtcCleanup();return result;
+}

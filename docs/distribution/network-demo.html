@@ -1,0 +1,15 @@
+<section id="mesh">
+<div class="eyebrow">Offline example · Workshop</div>
+<h3>Switch off the owner's device</h3>
+<p>Sam is enrolled. Alex has the correct Atlas build and current publisher metadata. No broker, GitHub or cloud host is connected. A new applicant also wants to join.</p>
+<form id="topology">
+<label>Owner device<select id="ownerState"><option>Offline</option><option>Reachable and approving</option></select></label>
+<label>Alex’s replica<select id="peerState"><option>Reachable with complete build</option><option>Missing a chunk</option><option>Unreachable</option></select></label>
+<label>Sam’s signed policy<select id="policyState"><option>Valid</option><option>Expired</option><option>Sam removed</option></select></label>
+<label>Package evidence<select id="releaseState"><option>Publisher verified</option><option>Signed only by admin</option><option>Publisher metadata expired</option></select></label>
+<label>New applicant<select id="joinMode"><option>Public ? unlimited</option><option>One use remaining</option><option>Approval required</option></select></label>
+<label>Public admission rule<select id="ruleState"><option>Valid</option><option>Expired</option><option>Revoked</option></select></label>
+</form>
+<output aria-live="polite"><b id="networkAccess"></b><div id="packageAccess"></div><div id="joinAccess"></div></output>
+<small>Simulated private subscription with no cached payload. Sam?s private subscription and the applicant?s join are independent. Alex and the owner are the only possible contacts in this example.</small>
+</section>

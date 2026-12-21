@@ -1,0 +1,509 @@
+#include "package_store.hpp"
+#include "json.hpp"
+#include "codec.hpp"
+#include "download.hpp"
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sodium.h>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <csignal>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+namespace crane::packages {
+using json = nlohmann::json;
+using tuf::Err;
+using tuf::Error;
+
+namespace {
+[[noreturn]] void bad(const std::string& m) { throw Error(Err::Malformed, m); }
+[[noreturn]] void storage(const std::string& m) { throw Error(Err::Storage, m); }
+void hit(const char* p) { if (PackageStore::failpoint) PackageStore::failpoint(p); }
+
+std::string randomId() { unsigned char b[6]; randombytes_buf(b, sizeof b); return tuf::toHex(b, sizeof b); }
+std::string sha256File(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) storage("cannot read " + p.string());
+    crypto_hash_sha256_state st;
+    crypto_hash_sha256_init(&st);
+    std::vector<char> buf(1 << 20);
+    while (in) {
+        in.read(buf.data(), (std::streamsize)buf.size());
+        if (in.gcount() > 0) crypto_hash_sha256_update(&st, (const unsigned char*)buf.data(), (unsigned long long)in.gcount());
+    }
+    unsigned char d[32];
+    crypto_hash_sha256_final(&st, d);
+    return tuf::toHex(d, 32);
+}
+bool linkLike(const fs::path& p) {
+    std::error_code ec;
+    auto t = fs::symlink_status(p, ec).type();
+    return t == fs::file_type::symlink || t == fs::file_type::junction;
+}
+bool validPart(const std::string& s) {
+    if (s.empty() || s.size() > 96 || s == "leases") return false;
+    return std::all_of(s.begin(), s.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'; }) && s[0] != '.';
+}
+bool pidAlive(long pid) {
+    if (pid <= 0) return false;
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    return ::kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+long selfPid() {
+#ifdef _WIN32
+    return (long)GetCurrentProcessId();
+#else
+    return (long)getpid();
+#endif
+}
+
+using FileMap = std::map<std::string, std::pair<uint64_t, std::string>>;
+FileMap listFiles(const fs::path& dir) {
+    FileMap out;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(dir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) storage("cannot list " + dir.string());
+        if (linkLike(it->path())) bad("links are not allowed in an installed version: " + it->path().string());
+        if (it->is_directory(ec)) continue;
+        if (!it->is_regular_file(ec)) bad("special file in an installed version: " + it->path().string());
+        out[fs::relative(it->path(), dir).generic_string()] = {(uint64_t)it->file_size(ec), sha256File(it->path())};
+    }
+    return out;
+}
+std::string lower(std::string s) { std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); }); return s; }
+
+// Builds a verified version folder at `tmp` from a payload. Returns its file map.
+FileMap stage(const Package& pkg, const Payload& payload, const fs::path& tmp) {
+    auto fmt = formatOf(payload.fileName);
+    std::error_code ec;
+    if (fmt == Format::Single) {
+        if (payload.inventory.size() != 1) bad("a single-file payload needs exactly one signed inventory entry");
+        auto& want = payload.inventory[0];
+        crane::release::validateInventory({{want.path, want.size, false, false}});
+        fs::create_directories((tmp / fs::path(want.path)).parent_path(), ec);
+        fs::copy_file(payload.file, tmp / fs::path(want.path), fs::copy_options::none, ec);
+        if (ec) storage("cannot copy the payload: " + ec.message());
+    } else {
+        if (payload.inventory.empty()) bad("an archive needs a signed inventory");
+        extract(payload.file, fmt, tmp, payload.limits);
+    }
+    hit("extracted");
+    auto actual = listFiles(tmp);
+    if (actual.size() != payload.inventory.size()) bad("the payload does not contain exactly what its signed inventory declares");
+    for (auto& want : payload.inventory) {
+        auto it = actual.find(want.path);
+        if (it == actual.end()) bad("signed file missing from the payload: " + want.path);
+        if (it->second.first != want.size || it->second.second != lower(want.sha256)) bad("file differs from its signed inventory entry: " + want.path);
+    }
+    if (pkg.kind == "portable" || pkg.kind == "declarative") {
+        if (payload.entry.empty() || !actual.count(payload.entry)) bad("the entry file is not in the payload: " + payload.entry);
+    }
+    for (auto& keep : pkg.preserve)   // user data lives in data/. A preserved path may never be an installed program file
+        for (auto& [path, meta] : actual)
+            if (path == keep || path.rfind(keep + "/", 0) == 0 || payload.entry == keep) bad("preserved data conflicts with an installed file: " + keep);
+    return actual;
+}
+}
+
+std::vector<std::string> permissionsOf(const Package& pkg) {
+    std::vector<std::string> out;
+    for (auto& s : pkg.shortcuts) out.push_back("shortcut:" + s);
+    for (auto& p : pkg.preserve) out.push_back("data:" + p);
+    for (auto& pr : pkg.profiles) { std::string a; for (auto& x : pr.args) a += (a.empty() ? "" : " ") + x; out.push_back("launch:" + pr.id + ":" + a); }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+std::string launchJsonOf(const Package& pkg) {
+    if (!pkg.launchable) return "";
+    json profiles = json::array();
+    for (auto& p : pkg.profiles) profiles.push_back({{"id", p.id}, {"label", p.label}, {"args", p.args}});
+    return tuf::canonical(tuf::parse(json{{"default", pkg.defaultProfile}, {"profiles", profiles}}.dump()));
+}
+
+void Lease::release() {
+    if (file_.empty()) return;
+    std::error_code ec;
+    fs::remove(file_, ec);
+    file_.clear();
+}
+
+PackageStore::PackageStore(fs::path root) : root_(std::move(root)) {
+    std::error_code ec;
+    fs::create_directories(root_ / "leases", ec);
+    if (ec || !fs::is_directory(root_)) storage("cannot use the package folder " + root_.string());
+}
+fs::path PackageStore::slotDir(const PackageId& id) const {
+    if (!validPart(id.publisher) || !validPart(id.package) || !validPart(id.slot)) throw Error(Err::Malformed, "unusable package identity");
+    return root_ / id.publisher / id.package / id.slot;
+}
+fs::path PackageStore::leaseDir(const PackageId& id) const { slotDir(id); return root_ / "leases" / id.key(); }
+fs::path PackageStore::versionDir(const PackageId& id, const std::string& version) const {
+    if (version.empty() || version.size() > 96 || version.find_first_of("/\\") != std::string::npos || version[0] == '.') bad("unusable version");
+    return slotDir(id) / "versions" / version;
+}
+
+void PackageStore::writeAtomic(const fs::path& file, const std::string& bytes) {
+    auto tmp = file; tmp += ".tmp-" + randomId();
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), (std::streamsize)bytes.size());
+        out.flush();
+        if (!out) { out.close(); std::error_code ec; fs::remove(tmp, ec); storage("cannot write " + file.string()); }
+    }
+    std::error_code ec;
+    fs::rename(tmp, file, ec);
+    if (ec) { fs::remove(tmp, ec); storage("cannot replace " + file.string()); }
+}
+
+namespace {
+json toJson(const Receipt& r) {
+    json files = json::object();
+    for (auto& [k, v] : r.files) files[k] = {{"size", v.first}, {"sha256", v.second}};
+    return {{"publisher", r.id.publisher}, {"package", r.id.package}, {"slot", r.id.slot}, {"version", r.version}, {"digest", r.digest},
+            {"kind", r.kind}, {"entry", r.entry}, {"files", files}, {"preserve", r.preserve}, {"permissions", r.permissions}, {"launch", r.launch}, {"generation", r.generation}};
+}
+std::optional<Receipt> fromFile(const fs::path& file) {
+    std::error_code ec;
+    if (!fs::exists(file, ec)) return std::nullopt;
+    std::ifstream in(file, std::ios::binary);
+    auto doc = json::parse(in, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object() || !doc.contains("files") || !doc["files"].is_object()) storage("receipt is unreadable: " + file.string());
+    Receipt r;
+    r.id = {doc.value("publisher", ""), doc.value("package", ""), doc.value("slot", "")};
+    r.version = doc.value("version", ""); r.digest = doc.value("digest", ""); r.kind = doc.value("kind", ""); r.entry = doc.value("entry", "");
+    r.generation = doc.value("generation", 0);
+    for (auto& [k, v] : doc["files"].items()) r.files[k] = {v.value("size", 0ull), v.value("sha256", "")};
+    for (auto& p : doc.value("preserve", json::array())) if (p.is_string()) r.preserve.push_back(p.get<std::string>());
+    for (auto& p : doc.value("permissions", json::array())) if (p.is_string()) r.permissions.push_back(p.get<std::string>());
+    r.launch = doc.value("launch", "");
+    return r;
+}
+}
+
+std::optional<Receipt> PackageStore::receipt(const PackageId& id) const { return fromFile(slotDir(id) / "receipt.json"); }
+std::optional<Receipt> PackageStore::pending(const PackageId& id) const { return fromFile(slotDir(id) / "pending.json"); }
+
+Receipt PackageStore::build(const PackageId& id, const Package& pkg, const std::string& version, const std::string& digest, const fs::path& dir) const {
+    Receipt r;
+    r.id = id; r.version = version; r.digest = digest; r.kind = pkg.kind;
+    r.files = listFiles(dir);
+    r.preserve = pkg.preserve;
+    r.permissions = permissionsOf(pkg);
+    r.launch = launchJsonOf(pkg);
+    return r;
+}
+
+Activation PackageStore::publish(const PackageId& id, const Receipt& next, const std::function<void()>& authorize) {
+    auto slot = slotDir(id);
+    auto current = receipt(id);
+    Receipt r = next;
+    r.generation = (current ? current->generation : 0) + 1;
+    if (current && current->version != r.version && liveLeases(id) > 0) {   // something is running from the old version: do not switch under it
+        if(authorize)authorize();
+        writeAtomic(slot / "pending.json", toJson(r).dump(2));
+        return Activation::Deferred;
+    }
+    hit("before-receipt");
+    if(authorize)authorize();
+    writeAtomic(slot / "receipt.json", toJson(r).dump(2));                  // the commit point
+    hit("after-receipt");
+    std::error_code ec;
+    fs::remove(slot / "pending.json", ec);
+    // keep the version we just left for rollback. Everything older goes
+    std::set<std::string> keep{r.version};
+    if (current) keep.insert(current->version);
+    for (auto& e : fs::directory_iterator(slot / "versions", ec)) {
+        auto name = e.path().filename().string();
+        if (!keep.count(name) && name.rfind(".tmp-", 0) != 0) fs::remove_all(e.path(), ec);
+    }
+    return Activation::Active;
+}
+
+Activation PackageStore::install(const PackageId& id, const Package& pkg, const Payload& payload, const std::function<void()>& authorize) {
+    if (pkg.kind != "portable" && pkg.kind != "archive") throw Error(Err::Unsupported, "this install kind is not available yet: " + pkg.kind);
+    auto slot = slotDir(id);
+    auto versions = slot / "versions";
+    std::error_code ec;
+    fs::create_directories(versions, ec);
+    fs::create_directories(slot / "data", ec);
+    if (ec) storage("cannot create the install folder");
+
+    uint64_t needed = 0;
+    for (auto& f : payload.inventory) needed += f.size;
+    std::error_code sp;
+    auto space = fs::space(root_, sp);
+    if (!sp && space.available < needed + reserveMargin) throw Error(Err::Budget, "there is not enough free space to install this");
+
+    auto tmp = versions / (".tmp-" + randomId());
+    fs::create_directories(tmp, ec);
+    try {
+        stage(pkg, payload, tmp);
+        auto receiptNext = build(id, pkg, pkg.version, payload.digest, tmp);
+        receiptNext.entry = payload.entry;
+        auto guard = lockSlot(id);
+        auto target = versionDir(id, pkg.version);
+        hit("before-publish-dir");
+        if (fs::exists(target, ec)) {
+            auto existing = listFiles(target);                           // versions are immutable: identical is fine, different is not
+            if (existing != receiptNext.files) throw Error(Err::Repository, "this version is already installed with different contents");
+            fs::remove_all(tmp, ec);
+        } else {
+            fs::rename(tmp, target, ec);
+            if (ec) storage("cannot publish the version folder: " + ec.message());
+        }
+        hit("after-publish-dir");
+        return publish(id, receiptNext, authorize);
+    } catch (...) {
+        std::error_code ignore;
+        fs::remove_all(tmp, ignore);
+        throw;
+    }
+}
+
+Activation PackageStore::activatePending(const PackageId& id) {
+    auto guard = lockSlot(id);
+    auto p = pending(id);
+    if (!p) return Activation::Active;
+    if (liveLeases(id) > 0) return Activation::Deferred;
+    auto dir = versionDir(id, p->version);
+    auto actual = listFiles(dir);                                        // recheck what was verified earlier, right before use
+    if (actual != p->files) throw Error(Err::Repository, "the waiting update changed on disk");
+    auto slot = slotDir(id);
+    auto current = receipt(id);
+    Receipt r = *p;
+    r.generation = (current ? current->generation : 0) + 1;
+    writeAtomic(slot / "receipt.json", toJson(r).dump(2));
+    std::error_code ec;
+    fs::remove(slot / "pending.json", ec);
+    std::set<std::string> keep{r.version};
+    if (current) keep.insert(current->version);
+    for (auto& e : fs::directory_iterator(slot / "versions", ec)) {
+        auto name = e.path().filename().string();
+        if (!keep.count(name) && name.rfind(".tmp-", 0) != 0) fs::remove_all(e.path(), ec);
+    }
+    return Activation::Active;
+}
+
+SlotGuard PackageStore::lockSlot(const PackageId& id) {
+    static std::mutex tableLock;
+    static std::map<std::string, std::unique_ptr<std::mutex>> table;
+    auto slot = slotDir(id);
+    std::error_code ec;
+    fs::create_directories(slot, ec);
+    std::mutex* m;
+    { std::lock_guard g(tableLock); auto& e = table[slot.string()]; if (!e) e = std::make_unique<std::mutex>(); m = e.get(); }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!m->try_lock()) {
+        if (std::chrono::steady_clock::now() > deadline) storage("another operation is using this application");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    auto path = slot / ".lock";
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+    while ((h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) {
+        if (std::chrono::steady_clock::now() > deadline) { m->unlock(); storage("another process is using this application"); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return SlotGuard((void*)1, [h, m](void*) { CloseHandle(h); m->unlock(); });
+#else
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+    while (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (std::chrono::steady_clock::now() > deadline) { ::close(fd); m->unlock(); storage("another process is using this application"); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (fd < 0) { m->unlock(); storage("cannot lock the application folder"); }
+    return SlotGuard((void*)1, [fd, m](void*) { ::close(fd); m->unlock(); });
+#endif
+}
+
+Lease PackageStore::acquire(const PackageId& id, long pid) {
+    auto dir = leaseDir(id);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    auto r = receipt(id);
+    auto file = dir / (randomId() + ".lease");
+    std::ofstream(file) << (pid ? pid : selfPid()) << "\n" << (r ? r->version : std::string()) << "\n";
+    if (!std::ifstream(file)) storage("cannot take a lease");
+    return Lease(file);
+}
+size_t PackageStore::liveLeases(const PackageId& id) {
+    auto dir = leaseDir(id);
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return 0;
+    size_t live = 0;
+    for (auto& e : fs::directory_iterator(dir, ec)) {
+        long pid = 0;
+        { std::ifstream in(e.path()); in >> pid; }
+        if (pidAlive(pid)) ++live; else fs::remove(e.path(), ec);       // a crashed process cannot block updates forever
+    }
+    return live;
+}
+
+void PackageStore::verify(const PackageId& id) const {
+    auto r = receipt(id);
+    if (!r) throw Error(Err::Repository, "not installed");
+    auto actual = listFiles(versionDir(id, r->version));
+    if (actual != r->files) throw Error(Err::Repository, "installed files differ from their receipt");
+}
+fs::path PackageStore::entryPath(const PackageId& id) const {
+    verify(id);
+    auto r = receipt(id);
+    if (r->entry.empty()) throw Error(Err::Repository, "this package has no entry file");
+    return versionDir(id, r->version) / fs::path(r->entry);
+}
+
+RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const Payload& clean, bool replaceEdits) {
+    auto r = receipt(id);
+    if (!r) throw Error(Err::Repository, "not installed");
+    if (liveLeases(id) > 0) throw Error(Err::Repository, "close the application before repairing it");
+    auto dir = versionDir(id, r->version);
+    std::error_code ec;
+    auto actual = fs::exists(dir, ec) ? listFiles(dir) : FileMap{};
+    RepairReport report;
+    for (auto& [path, meta] : r->files) {
+        auto it = actual.find(path);
+        if (it == actual.end()) report.restored.push_back(path);
+        else if (it->second != meta) (replaceEdits ? report.restored : report.keptModified).push_back(path);
+    }
+    if (report.restored.empty() && report.keptModified.empty() && actual.size() == r->files.size()) return report;
+
+    auto tmp = slotDir(id) / "versions" / (".tmp-" + randomId());
+    fs::create_directories(tmp, ec);
+    try {
+        auto fresh = stage(pkg, clean, tmp);
+        if (fresh != r->files) throw Error(Err::Repository, "the clean copy is not the installed version");
+        if (replaceEdits) {                                            // a clean copy replaces the folder. Data lives elsewhere
+            auto old = slotDir(id) / "versions" / (".old-" + randomId());
+            if (fs::exists(dir, ec)) fs::rename(dir, old, ec);
+            if (ec) storage("cannot set the damaged copy aside: " + ec.message());
+            fs::rename(tmp, dir, ec);
+            if (ec) { fs::rename(old, dir, ec); storage("cannot place the clean copy"); }
+            fs::remove_all(old, ec);
+        } else {                                                       // restore only what is missing and keep what the user changed
+            for (auto& path : report.restored) {
+                auto from = tmp / fs::path(path), to = dir / fs::path(path);
+                fs::create_directories(to.parent_path(), ec);
+                fs::copy_file(from, to, fs::copy_options::none, ec);
+                if (ec) storage("cannot restore " + path);
+            }
+            fs::remove_all(tmp, ec);
+        }
+    } catch (...) { std::error_code ignore; fs::remove_all(tmp, ignore); throw; }
+    return report;
+}
+
+void PackageStore::uninstall(const PackageId& id, bool removeData) {
+    auto slot = slotDir(id);
+    auto guard = lockSlot(id);
+    if (liveLeases(id) > 0) throw Error(Err::Repository, "close the application before removing it");
+    std::error_code ec;
+    fs::remove_all(slot / "versions", ec);
+    fs::remove(slot / "receipt.json", ec);
+    fs::remove(slot / "pending.json", ec);
+    if (removeData) fs::remove_all(slot / "data", ec);
+    fs::remove_all(leaseDir(id), ec);
+    if (fs::is_empty(slot, ec)) { fs::remove(slot, ec); fs::remove(slot.parent_path(), ec); fs::remove(slot.parent_path().parent_path(), ec); }
+}
+
+std::vector<PackageId> PackageStore::installed() const {
+    std::vector<PackageId> out;
+    std::error_code ec;
+    for (auto& pub : fs::directory_iterator(root_, ec)) {
+        if (!pub.is_directory(ec) || pub.path().filename() == "leases") continue;
+        for (auto& pkg : fs::directory_iterator(pub.path(), ec))
+            for (auto& slot : fs::directory_iterator(pkg.path(), ec))
+                if (fs::exists(slot.path() / "receipt.json", ec))
+                    out.push_back({pub.path().filename().string(), pkg.path().filename().string(), slot.path().filename().string()});
+    }
+    std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.key() < b.key(); });
+    return out;
+}
+
+MoveReport PackageStore::importFrom(const fs::path& other) {
+    MoveReport report;
+    std::error_code ec;
+    if (!fs::exists(other, ec)) throw Error(Err::Storage, "the source folder is not available: " + other.string());
+    PackageStore source(other);
+    for (auto& id : source.installed()) {
+        auto label = id.key();
+        try {
+            auto r = source.receipt(id);
+            auto from = source.versionDir(id, r->version);
+            if (listFiles(from) != r->files) { report.refused.push_back(label + ": files differ from the receipt"); continue; }
+            auto slot = slotDir(id);
+            if (fs::exists(slot / "receipt.json", ec)) { report.refused.push_back(label + ": already installed here"); continue; }
+            auto staging = slot.parent_path() / (".import-" + randomId());
+            fs::create_directories(staging / "versions", ec);
+            try {
+                fs::copy(from, staging / "versions" / r->version, fs::copy_options::recursive, ec);
+                if (ec) storage("cannot copy " + label + ": " + ec.message());
+                hit("import-copied");
+                if (fs::exists(source.dataDir(id), ec)) fs::copy(source.dataDir(id), staging / "data", fs::copy_options::recursive, ec);
+                else fs::create_directories(staging / "data", ec);
+                if (listFiles(staging / "versions" / r->version) != r->files) throw Error(Err::Repository, "the copy of " + label + " does not match its receipt");
+                fs::copy_file(source.slotDir(id) / "receipt.json", staging / "receipt.json", fs::copy_options::none, ec);
+                if (ec) storage("cannot copy the receipt");
+                fs::remove_all(slot, ec);                                  // an incomplete earlier attempt, never a receipted install
+                fs::rename(staging, slot, ec);
+                if (ec) storage("cannot place " + label + ": " + ec.message());
+            } catch (...) { std::error_code ignore; fs::remove_all(staging, ignore); throw; }
+            report.moved.push_back(label);
+        } catch (const Error& e) { report.refused.push_back(label + ": " + e.what()); }
+    }
+    return report;
+}
+
+CacheReport PackageStore::cleanCache() {
+    CacheReport report;
+    std::error_code ec;
+    auto size = [&](const fs::path& p) {
+        uint64_t n = 0;
+        for (auto it = fs::recursive_directory_iterator(p, ec); it != fs::recursive_directory_iterator(); it.increment(ec))
+            if (!linkLike(it->path()) && it->is_regular_file(ec)) n += it->file_size(ec);
+        return n;
+    };
+    auto drop = [&](const fs::path& p) {
+        if (linkLike(p)) { report.skipped.push_back(p.string() + " (link)"); return; }   // never follow or delete through a link
+        report.bytes += size(p);
+        fs::remove_all(p, ec);
+        report.removed.push_back(p.string());
+    };
+    for (auto& id : installed()) {
+        auto slot = slotDir(id);
+        auto r = receipt(id);
+        auto p = pending(id);
+        std::set<std::string> keep{r->version};
+        if (p) keep.insert(p->version);
+        for (auto& e : fs::directory_iterator(slot / "versions", ec)) {
+            auto n = e.path().filename().string();
+            if (n.rfind(".tmp-", 0) == 0 || n.rfind(".old-", 0) == 0) drop(e.path());
+        }
+    }
+    // Leftovers of interrupted imports can sit where no install exists yet, so scan the whole managed tree.
+    for (auto& pub : fs::directory_iterator(root_, ec)) {
+        if (!pub.is_directory(ec) || pub.path().filename() == "leases" || linkLike(pub.path())) continue;
+        for (auto& pkg : fs::directory_iterator(pub.path(), ec))
+            if (!linkLike(pkg.path()) && pkg.is_directory(ec))
+                for (auto& e : fs::directory_iterator(pkg.path(), ec))
+                    if (e.path().filename().string().rfind(".import-", 0) == 0) drop(e.path());
+    }
+    return report;
+}
+}

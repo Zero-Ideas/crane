@@ -1,0 +1,21 @@
+{
+ "generator": "securesystemslib encode_canonical, python-tuf 7.0.1 environment",
+ "vectors": [
+  {
+   "input": "{\"b\":1,\"a\":{\"z\":[3,2,1],\"y\":null},\"c\":true}",
+   "canonical": "{\"a\":{\"y\":null,\"z\":[3,2,1]},\"b\":1,\"c\":true}"
+  },
+  {
+   "input": "{\"unknown\":{\"nested\":{\"k\":\"v\",\"a\":[{\"x\":1,\"b\":2}]}},\"_type\":\"root\",\"version\":1}",
+   "canonical": "{\"_type\":\"root\",\"unknown\":{\"nested\":{\"a\":[{\"b\":2,\"x\":1}],\"k\":\"v\"}},\"version\":1}"
+  },
+  {
+   "input": "{\"q\":\"say \\\"hi\\\"\",\"bs\":\"a\\\\b\",\"u\":\"\\u00e9\\u6771\\ud83d\\ude00\",\"ctl\":\"line\\nbreak\\ttab\\u0001\"}",
+   "canonical": "{\"bs\":\"a\\\\b\",\"ctl\":\"line\nbreak\ttab\u0001\",\"q\":\"say \\\"hi\\\"\",\"u\":\"é東😀\"}"
+  },
+  {
+   "input": "{\"neg\":-5,\"zero\":0,\"big\":9007199254740993,\"f\":false,\"e\":\"\",\"k\\u00e9\":1,\"K\":2,\"a\":3}",
+   "canonical": "{\"K\":2,\"a\":3,\"big\":9007199254740993,\"e\":\"\",\"f\":false,\"ké\":1,\"neg\":-5,\"zero\":0}"
+  }
+ ]
+}

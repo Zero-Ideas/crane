@@ -1,0 +1,33 @@
+{
+  "source": "decisions.md section 19, concurrent events table",
+  "rows": [
+    {"event": "Public rule closes while disconnected", "status": "covered", "tests": ["networks_replica"],
+     "evidence": "A replica that has not heard of a revocation still admits, loses access when it syncs, and a revoked rule id cannot return. Checkpoint expiry ends admission.", "gap": ""},
+    {"event": "Owner restores old issuer state", "status": "partial", "tests": ["networks_replica"],
+     "evidence": "A new epoch kills every outstanding code and a fresh issuer rejects old ones.", "gap": "Restoring an old ledger is not detected, and issuance is not locked until a new epoch."},
+    {"event": "Member loses access during a private download", "status": "partial", "tests": ["mixed_distribution"],
+     "evidence": "Late bytes are rejected, the network-specific staging directory is quarantined and nothing is published.", "gap": "Clearing active grants across all clients and other caches is not demonstrated."},
+    {"event": "Network removed while public app runs", "status": "partial", "tests": ["mixed_distribution", "packages_install", "studio_end_to_end"],
+     "evidence": "A public download drops the network peer and records the changed route while continuing through a public host.", "gap": "No combined test removes a network while the installed app is running."},
+    {"event": "Source fails after partial delivery", "status": "covered", "tests": ["mixed_distribution", "release_pipeline"],
+     "evidence": "Verified chunks are kept, the retry fetches only what is missing, and another approved source covers the rest.", "gap": ""},
+    {"event": "Subscription changes during install review", "status": "covered", "tests": ["studio_end_to_end", "features_planner"],
+     "evidence": "An approval carries the review digest, a changed release is refused as stale, and feature plans go stale on any input change. The previous receipt stays active.", "gap": ""},
+    {"event": "Metadata expires between staging and activation", "status": "covered", "tests": ["release_pipeline", "update_end_to_end"],
+     "evidence": "Activation revalidates trust and freshness, a revocation overrides an approved plan, and the installed version is unchanged.", "gap": ""},
+    {"event": "User launches as the updater commits", "status": "covered", "tests": ["packages_install"],
+     "evidence": "Twelve rounds with both orderings: the app starts on exactly one complete generation, or the update waits for it.", "gap": ""},
+    {"event": "Module removed during transfer", "status": "partial", "tests": ["features_planner"],
+     "evidence": "A change that touches a feature with a running lease is refused or deferred, never applied silently.", "gap": "Resumable checkpoints are not shown to survive a module removal."},
+    {"event": "Drive disappears during move", "status": "partial", "tests": ["packages_install"],
+     "evidence": "The source stays untouched, copies are verified before they count, and an interrupted copy leaves nothing believed.", "gap": "No journal phase or volume identifiers, and no reconciliation of interrupted cleanup on reconnect."},
+    {"event": "GUI and CLI approve the same request", "status": "covered", "tests": ["engine_ipc", "cli_end_to_end"],
+     "evidence": "One decision wins, the loser is told, an identical retry returns the stored result.", "gap": ""},
+    {"event": "Unknown required extension reaches old client", "status": "covered", "tests": ["packages_install","studio_end_to_end"],
+     "evidence": "A signed future release carrying a required extension is refused before payload staging. No receipt is created.", "gap": ""},
+    {"event": "Package page unavailable or malformed", "status": "covered", "tests": ["studio_end_to_end","launcher_startup","launcher_workflow"],
+     "evidence": "The renderer exercises missing and malformed pages with a text fallback. The application launches from a verified local receipt independently of the page.", "gap": ""},
+    {"event": "Bad update plus incompatible database", "status": "partial", "tests": ["launcher_slots"],
+     "evidence": "Rollback is refused when the older build cannot read the database, and trust and invite state are never touched.", "gap": "No read-only repair mode."}
+  ]
+}
