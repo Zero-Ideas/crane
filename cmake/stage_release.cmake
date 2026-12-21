@@ -1,15 +1,30 @@
 # Copies one build's files into releases/<os>/<cpu>/ and writes release.json beside them.
 # -DFILES=a|b|c  -DDESTS=dir1|dir2  -DVERSION=x.y.z  -DOS=windows  -DARCH=x64
+# A file that is in use (Crane running from this folder) is left as it is, with a warning: release.json always
+# describes the files actually in the folder, so the folder stays consistent and the next build updates it.
 string(REPLACE "|" ";" files "${FILES}")
 string(REPLACE "|" ";" dests "${DESTS}")
+set(names "")
+foreach(f ${files})
+  get_filename_component(name "${f}" NAME)
+  list(APPEND names "${name}")
+endforeach()
 foreach(dest ${dests})
-  # The folder is generated: anything left from an older build would be offered as part of this one.
-  file(REMOVE_RECURSE "${dest}")
   file(MAKE_DIRECTORY "${dest}")
+  # Anything an older build left that this one does not ship would otherwise be offered as part of it.
+  file(GLOB present RELATIVE "${dest}" "${dest}/*")
+  foreach(old ${present})
+    if(NOT old STREQUAL "release.json" AND NOT old IN_LIST names)
+      file(REMOVE_RECURSE "${dest}/${old}")
+    endif()
+  endforeach()
   set(entries "")
   foreach(f ${files})
     get_filename_component(name "${f}" NAME)
-    file(COPY_FILE "${f}" "${dest}/${name}")
+    file(COPY_FILE "${f}" "${dest}/${name}" RESULT copied ONLY_IF_DIFFERENT)
+    if(NOT copied STREQUAL "0")
+      message(WARNING "${dest}/${name} is in use and was not updated (${copied}). Close Crane and build again.")
+    endif()
     file(SHA256 "${dest}/${name}" digest)
     file(SIZE "${dest}/${name}" length)
     if(entries)

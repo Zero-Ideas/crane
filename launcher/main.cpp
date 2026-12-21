@@ -85,6 +85,7 @@ static std::string startCrane(const fs::path& launcherHome,const fs::path& root,
     SDL_DestroyProcess(proc);   // forgets the handle; Crane keeps running
     return {};
 }
+#include "install.inl"
 #include "uninstall.inl"
 #include "panel.inl"
 }
@@ -152,6 +153,16 @@ int main(int argc,char** argv)try{
         check(why.empty(),why);
         std::cout<<json{{"scheduled",true},{"program",r.program},{"data",r.data},{"received",r.received}}.dump(2)<<std::endl;
         return 0;
+    }
+    if(args[0]=="install-crane"){   // install-crane [--desktop-shortcut]   ("install" is a Packages command)
+        check(args.size()==1||(args.size()==2&&args[1]=="--desktop-shortcut"),"install-crane takes only --desktop-shortcut");
+        std::cout<<installCrane(root,args.size()==2).dump(2)<<std::endl;
+        return 0;
+    }
+    if(args[0]=="--uninstall"){   // Settings > Apps > Uninstall
+        check(args.size()==1,"--uninstall takes no other arguments");
+        Mode m;m.customProfile=customProfile;m.uninstall=true;
+        return gui(c,false,m);
     }
     if(args[0]=="--features"){
         check(args.size()==1||(args.size()==2&&args[1]=="--from-crane"),"--features takes only --from-crane");

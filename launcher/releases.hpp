@@ -52,11 +52,17 @@ static std::optional<ReleaseSet> readSet(const fs::path& dir){
 static fs::path downloadRoot(const fs::path& home){return home/"releases"/platformDir();}
 static std::vector<ReleaseSet> releaseSets(const fs::path& home){
     std::vector<ReleaseSet> out;
-    std::vector<fs::path> local{executableDir()/"releases"/platformDir()};
+    // The set beside the launcher, the launcher's own folder when it is started from inside a set, and the
+    // releases folder of the folder it was started from.
+    std::vector<fs::path> local{executableDir()/"releases"/platformDir(),executableDir()};
     std::error_code ec;
-    auto cwd=fs::current_path(ec)/"releases"/platformDir();
-    if(!ec&&!fs::equivalent(cwd,local[0],ec))local.push_back(cwd);
-    for(auto& d:local)if(auto s=readSet(d))out.push_back(*s);
+    auto cwd=fs::current_path(ec);
+    if(!ec)local.push_back(cwd/"releases"/platformDir());
+    std::vector<fs::path> seen;
+    for(auto& d:local){
+        if(std::any_of(seen.begin(),seen.end(),[&](auto& s){std::error_code e;return fs::equivalent(s,d,e);}))continue;
+        if(auto s=readSet(d)){out.push_back(*s);seen.push_back(d);}
+    }
     for(auto& e:fs::directory_iterator(downloadRoot(home),ec)){
         if(!e.is_directory()||!fs::exists(e.path()/"complete"))continue;
         if(auto s=readSet(e.path())){s->downloaded=true;out.push_back(*s);}

@@ -126,7 +126,7 @@ static int finishUninstall(const Args& a){
         try{Console c(root,engineHome);c.run({"login-start","remove"});}catch(const std::exception&){}   // may not be registered
         removeLauncherState(root,custom,failed);
         removeData(engineHome,r,failed);
-        if(r.program)removeProgram(program,failed);
+        if(r.program){unregisterApp(program,failed);removeProgram(program,failed);}
         result={{"removed",failed.empty()},{"failed",failed},{"kept_data",!r.data},{"kept_received",!r.received}};
     }
     if(!log.empty()){std::ofstream(log)<<result.dump();return result["removed"]?0:1;}

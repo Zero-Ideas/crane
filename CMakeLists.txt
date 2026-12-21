@@ -159,7 +159,7 @@ target_include_directories(CraneLauncher PRIVATE app modules ${CMAKE_BINARY_DIR}
 target_compile_definitions(CraneLauncher PRIVATE CRANE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(CraneLauncher PRIVATE crane_features crane_update crane_authoring crane_https crane_engine imgui)
 if(WIN32)
-  target_link_libraries(CraneLauncher PRIVATE shell32 ole32)
+  target_link_libraries(CraneLauncher PRIVATE shell32 ole32 uuid)
 endif()
 # Feature modules (modules/module.h): shared libraries the launcher installs and the desktop attaches to. Each one
 # has its own static C runtime and its own copy of the Dear ImGui core (never the SDL backends), built from the

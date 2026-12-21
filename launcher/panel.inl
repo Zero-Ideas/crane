@@ -33,6 +33,7 @@ struct Mode {
     bool fromCrane=false;      // opened from Crane's Settings > Features: Crane is running
     bool customProfile=false;  // started with --profile: Crane gets the same one
     std::string message;       // shown first, e.g. why Crane could not start
+    bool uninstall=false;      // opened from Settings > Apps: show the uninstall dialog at once
 };
 struct Panel {
     Console& c;
@@ -50,11 +51,16 @@ struct Panel {
     json candidate;
     char installRoot[80]{},updateRepo[1024]{},updateAnchor[1024]{};
     bool self=false,about=false,askUninstall=false;
+    bool inInstallFolder=runningInstalled();   // this launcher runs from the installation folder
+    bool desktopIcon=true;
     Removal removal;
     int exitCode=0;
     Panel(Console& client,chrome::Frame& f,Mode m):c(client),frame(f),mode(std::move(m)),profile(c.store.load()),selected(profile.requested){
         status=!mode.message.empty()?mode.message:mode.fromCrane?"Change the modules Crane loads. Apply changes restarts Crane with them.":
                "Choose the modules you want, then Apply changes, or just Launch Crane. Next time Crane starts directly.";
+        askUninstall=mode.uninstall;
+        if(!inInstallFolder&&!mode.fromCrane&&mode.message.empty())
+            status="Tick the modules you want; they are installed with Crane.";
         try{if(!c.sync().empty()){profile=c.store.load();selected=profile.requested;}}catch(const std::exception&){}
         startCheck();
     }
@@ -117,6 +123,11 @@ struct Panel {
                 }
                 status=result["changed"]?"Modules updated. Starting Crane...":"Nothing changed. Starting Crane...";
                 launch(result["changed"]?chrome::RestartCrane:0);
+            }else if(kind=="install"){
+                // The installed launcher takes over: it shows this screen once, then starts Crane from now on.
+                auto why=startInstalled(mode.customProfile?c.home:c.engineHome,mode.customProfile);
+                if(!why.empty()){status=why;return;}
+                frame.closeRequested=true;
             }else if(kind=="download"){
                 installed=c.run({"release-info"});offer=nullptr;
                 offered=components(moduleSource(c.home));profile=c.store.load();selected=profile.requested;
@@ -160,14 +171,26 @@ struct Panel {
         ui::EndMenuBar();
     }
     // The main action, larger than everything else so it reads first.
-    void launchButton(){
+    bool bigButton(const char* label){
         float em=ui::GetFontSize();
         ui::PushFont(nullptr,em*1.5f);
         ui::PushStyleColor(ImGuiCol_Button,ui::GetStyleColorVec4(ImGuiCol_ButtonHovered));
         ui::PushStyleColor(ImGuiCol_ButtonHovered,ui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-        bool go=ui::Button(mode.fromCrane?"Back to Crane":"Launch Crane",{-1,ui::GetFontSize()*2.6f});
+        bool go=ui::Button(label,{-1,ui::GetFontSize()*2.6f});
         ui::PopStyleColor(2);ui::PopFont();
-        if(go)launch();
+        return go;
+    }
+    void launchButton(){
+        if(!inInstallFolder&&!mode.fromCrane){
+            if(bigButton("Install Crane"))
+                runAsync([this]{installCrane(c.home,desktopIcon);return json{{"kind","install"}};});
+            ui::TextDisabled("Installs to %s for you only. No administrator rights needed.",utf8(installDir()).c_str());
+            ui::Checkbox("Desktop shortcut",&desktopIcon);
+            ui::SameLine();ui::TextDisabled("A Start menu shortcut and a Settings > Apps entry are always added.");
+            if(ui::SmallButton("Run without installing"))launch();
+            return;
+        }
+        if(bigButton(mode.fromCrane?"Back to Crane":"Launch Crane"))launch();
         if(!mode.fromCrane)ui::TextDisabled("Starts Crane with the modules marked Active below.");
     }
     void featuresSection(){
