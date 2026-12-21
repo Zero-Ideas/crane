@@ -105,11 +105,21 @@ static void unregisterApp(const fs::path& dir,std::vector<std::string>& failed){
 }
 // Copies the active release set and this launcher into the installation folder. Every copied file is checked
 // against release.json before it replaces the old one, so a failed install leaves a working older one.
-static json installCrane(const fs::path& launcherHome,bool desktop){
+// The launcher is the whole installer: sent on its own, it downloads the newest signed Crane for this computer
+// from the update channel and installs that. A releases folder beside it is used when it is newer, or when the
+// channel cannot be reached.
+static json installCrane(Console& c,bool desktop){
+    auto launcherHome=c.home;
     auto target=installDir(),self=selfPath();
     check(!runningInstalled(),"Crane is already installed in "+utf8(target)+".");
+    json fetched=nullptr;
+    std::string offline;
+    if(updateSource()){
+        try{fetched=c.run({"release-download"});}
+        catch(const std::exception& e){offline=e.what();}
+    }else offline="this launcher has no update channel";
     auto set=activeSet(launcherHome);
-    check(set.has_value(),"There is no releases/"+platformPath()+" folder beside the launcher to install from.");
+    check(set.has_value(),"Could not download Crane ("+offline+"), and there is no releases/"+platformPath()+" folder beside the launcher.");
     auto dest=target/"releases"/platformDir();
     fs::create_directories(dest);
     // Files an older installation had that this version no longer ships.
@@ -131,7 +141,9 @@ static json installCrane(const fs::path& launcherHome,bool desktop){
     };
     for(auto& [name,f]:set->files)place(set->file(name),dest/fs::u8path(name),f.sha256);
     {std::ifstream in(set->dir/"release.json",std::ios::binary);std::ofstream out(dest/"release.json",std::ios::binary);out<<in.rdbuf();}
-    place(self,target/LauncherFile,"");
+    // The launcher from the set when it has one, so an old launcher installs the new one; else this one.
+    if(set->has(LauncherFile))place(set->file(LauncherFile),target/LauncherFile,set->files.at(LauncherFile).sha256);
+    else place(self,target/LauncherFile,"");
     std::error_code ec;
     auto from=self.parent_path();
     if(fs::is_regular_file(from/"README.md",ec))place(from/"README.md",target/"README.md","");
@@ -151,7 +163,8 @@ static json installCrane(const fs::path& launcherHome,bool desktop){
     shortcuts.push_back(utf8(entry));
 #endif
 #endif
-    return {{"installed",utf8(target)},{"version",set->version},{"launcher",utf8(target/LauncherFile)},{"shortcuts",shortcuts}};
+    return {{"installed",utf8(target)},{"version",set->version},{"launcher",utf8(target/LauncherFile)},{"shortcuts",shortcuts},
+            {"downloaded",set->downloaded},{"channel_problem",offline.empty()?json(nullptr):json(offline)}};
 }
 // Starts the installed launcher with the same profile choice. Returns an empty string on success.
 static std::string startInstalled(const fs::path& root,bool customProfile){

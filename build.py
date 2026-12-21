@@ -30,7 +30,8 @@ def write_manifest(staging, archive_name):
     Only the launcher consumes it, and only through the signed manifest that carries it (publish-native).
     Reads the staging folder; never changes what goes into the archive.
     """
-    entry = {"Windows": "Crane.exe", "Darwin": "Crane.app", "Linux": "Crane"}[system]
+    os_name = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[system]
+    entry = {"Windows": f"releases/{os_name}/{arch}/Crane.exe", "Darwin": "Crane.app", "Linux": f"releases/{os_name}/{arch}/Crane"}[system]
     inventory = []
     for path in sorted(staging.rglob("*")):
         if path.is_file() and not path.is_symlink():

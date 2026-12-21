@@ -108,6 +108,33 @@ with tempfile.TemporaryDirectory() as tmp:
     except ImportError:
         print("SKIPPED: the cryptography package is not installed, so tools/channel.py refresh was not checked")
 
+    # The launcher sent on its own to someone else: Install downloads the newest signed set and installs it.
+    sent = tmp / "sent"
+    sent.mkdir()
+    shutil.copy2(launcher, sent / launcher.name)
+    target, subkey = tmp / "Programs" / "Crane", "Software\\CraneChannelTest-" + str(os.getpid())
+    env_install = dict(env, CRANE_INSTALL_DIR=str(target), CRANE_SHORTCUT_DIR=str(tmp / "links"), CRANE_UNINSTALL_SUBKEY=subkey)
+    try:
+        p = subprocess.run([sent / launcher.name, "--profile", tmp / "friend", "install-crane"], capture_output=True,
+                           text=True, timeout=180, env=env_install, cwd=tmp)
+        assert p.returncode == 0, (p.stdout, p.stderr)
+        done = json.loads(p.stdout)
+        assert done["version"] == "9.0.0" and done["downloaded"] and done["channel_problem"] is None, done
+        for name, meta in manifest["files"].items():
+            assert hashlib.sha256((target / "releases" / host_os / host_cpu / name).read_bytes()).hexdigest() == meta["sha256"], name
+        assert (target / launcher.name).read_bytes() == (staged / launcher.name).read_bytes()
+    finally:
+        if os.name == "nt":
+            import winreg
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+            except OSError:
+                pass
+    # With no channel and nothing beside it, it says why instead of installing nothing.
+    p = subprocess.run([sent / launcher.name, "--profile", tmp / "friend2", "install-crane"], capture_output=True, text=True,
+                       timeout=60, env=dict(env_install, CRANE_UPDATE_SOURCE=str(tmp / "missing-channel")), cwd=tmp)
+    assert p.returncode != 0 and "Could not download Crane" in p.stderr, p.stderr
+
     # A file changed in the channel after signing is refused and nothing is marked complete.
     target = repo / "targets" / host_os / host_cpu / "9.0.0" / module
     data = bytearray(target.read_bytes())

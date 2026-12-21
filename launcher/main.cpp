@@ -156,7 +156,7 @@ int main(int argc,char** argv)try{
     }
     if(args[0]=="install-crane"){   // install-crane [--desktop-shortcut]   ("install" is a Packages command)
         check(args.size()==1||(args.size()==2&&args[1]=="--desktop-shortcut"),"install-crane takes only --desktop-shortcut");
-        std::cout<<installCrane(root,args.size()==2).dump(2)<<std::endl;
+        std::cout<<installCrane(c,args.size()==2).dump(2)<<std::endl;
         return 0;
     }
     if(args[0]=="--uninstall"){   // Settings > Apps > Uninstall

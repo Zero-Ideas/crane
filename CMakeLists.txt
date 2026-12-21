@@ -283,11 +283,14 @@ add_test(NAME release_channel COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURC
 set_tests_properties(release_channel PROPERTIES TIMEOUT 240)
 add_test(NAME module_attach COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/modules_cli.py $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:crane_module_check>)
 set_tests_properties(module_attach PROPERTIES TIMEOUT 120)
-install(TARGETS Crane BUNDLE DESTINATION . COMPONENT Desktop RUNTIME DESTINATION . COMPONENT Desktop)
-install(TARGETS cranectl RUNTIME DESTINATION . COMPONENT CLI)
+# The archive is the launcher plus one copy of everything else, in releases/<os>/<cpu>/. Crane, cranectl and the
+# bootstrap live only there; the launcher starts them from it or installs them. macOS app bundles are not staged
+# into the set yet, so Crane.app still ships beside the launcher there.
+if(APPLE)
+  install(TARGETS Crane BUNDLE DESTINATION . COMPONENT Desktop)
+endif()
 install(TARGETS CraneLauncher RUNTIME DESTINATION . COMPONENT Launcher)
 install(DIRECTORY $<TARGET_FILE_DIR:CraneLauncher>/releases/ DESTINATION releases COMPONENT Launcher)
-install(TARGETS CraneBootstrap RUNTIME DESTINATION . COMPONENT Launcher)
 
 # Tests stay on 127.0.0.1 (net/net.cpp loopbackOnly): Windows asks about firewall access for every program that
 # listens on a real network interface, and a test run must not raise those prompts. The STUN test is the exception:

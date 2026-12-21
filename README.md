@@ -2,7 +2,7 @@
 
 Crane uses Dear ImGui and SDL3 with a custom title bar where the window system supports it. Drag files onto the window or use File to choose them. F11 or View > Fullscreen toggles fullscreen.
 
-Download the archive matching your OS and CPU. Use x64 for Intel or AMD desktops and ARM64 for Apple silicon or ARM PCs. Extract the archive and open `Crane.exe` on Windows, `Crane.app` on macOS or `./Crane` on Linux. The Windows executable is self-contained and uses the existing LocalAppData profile. Run as a standard user. Linux requires a desktop with X11 or Wayland and a file picker such as an XDG desktop portal. Window managers may limit Always on top. Builds are unsigned.
+Download the archive matching your OS and CPU. Use x64 for Intel or AMD desktops and ARM64 for Apple silicon or ARM PCs. Extract the archive and open `CraneLauncher` (`CraneLauncher.exe` on Windows). It is also all you need to send someone: on its own it downloads the newest signed Crane for their computer and installs it. The Windows executable is self-contained and uses the existing LocalAppData profile. Run as a standard user. Linux requires a desktop with X11 or Wayland and a file picker such as an XDG desktop portal. Window managers may limit Always on top. Builds are unsigned.
 
 ## Sending to a group
 

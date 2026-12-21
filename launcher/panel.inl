@@ -182,9 +182,11 @@ struct Panel {
     }
     void launchButton(){
         if(!inInstallFolder&&!mode.fromCrane){
-            if(bigButton("Install Crane"))
-                runAsync([this]{installCrane(c.home,desktopIcon);return json{{"kind","install"}};});
-            ui::TextDisabled("Installs to %s for you only. No administrator rights needed.",utf8(installDir()).c_str());
+            bool bare=offered.components.empty();   // sent on its own: everything comes from the channel
+            if(bigButton(bare?"Download and install Crane":"Install Crane"))
+                runAsync([this]{installCrane(c,desktopIcon);return json{{"kind","install"}};});
+            ui::TextDisabled("Gets the newest Crane%s, checks its signatures and installs it to %s for you only. No administrator rights needed.",
+                             hasChannel()?" from GitHub":"",utf8(installDir()).c_str());
             ui::Checkbox("Desktop shortcut",&desktopIcon);
             ui::SameLine();ui::TextDisabled("A Start menu shortcut and a Settings > Apps entry are always added.");
             if(ui::SmallButton("Run without installing"))launch();
@@ -203,7 +205,7 @@ struct Panel {
             ui::TableSetupColumn("State",ImGuiTableColumnFlags_WidthFixed,9*em);
             ui::TableHeadersRow();
             if(offered.components.empty()){
-                ui::TableNextColumn();ui::TextDisabled("No modules are bundled with this launcher.");
+                ui::TableNextColumn();ui::TextDisabled("Modules appear here once Crane is installed or downloaded.");
             }
             for(auto& b:modules::catalog){
                 auto it=offered.components.find(b.id);
