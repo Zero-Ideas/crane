@@ -1,4 +1,5 @@
 #include "download.hpp"
+#include "progress.hpp"
 #include <algorithm>
 #include <fstream>
 #include <set>
@@ -58,7 +59,7 @@ StageResult Stager::stage(const Descriptor& d, const std::atomic<bool>* cancel) 
     result.file = done;
     repo.revalidate(d);                                              // nothing is fetched for a plan that is already void
     if (fs::exists(done, ec)) {                                      // a finished earlier attempt is trusted only after verifying again
-        try { repo.verify(d, done); repo.revalidate(d); source.commitCheck();return result; } catch (const Error& e) {
+        try { repo.verify(d, done); repo.revalidate(d); source.commitCheck(); reportDownloaded((uint64_t)d.length); return result; } catch (const Error& e) {
             if(e.code!=Err::LengthOrHash) throw;
             fs::remove(done, ec);
             if(ec)throw Error(Err::Storage,"Cannot discard invalid staged file");
@@ -84,7 +85,7 @@ StageResult Stager::stage(const Descriptor& d, const std::atomic<bool>* cancel) 
             in.read(buf.data(), (std::streamsize)len);
             if ((uint64_t)in.gcount() != len) continue;
             auto want = map.sha256.empty() ? d.sha256 : map.sha256[i];
-            if (hashOf(buf) == want) { have[i] = 1; result.reusedBytes += len; }
+            if (hashOf(buf) == want) { have[i] = 1; result.reusedBytes += len; reportDownloaded(len); }
         }
     }
     {   // make the part file the right size without disturbing verified bytes
@@ -109,6 +110,7 @@ StageResult Stager::stage(const Descriptor& d, const std::atomic<bool>* cancel) 
         out.flush();
         if (!out) throw Error(Err::Storage, "cannot write the staging file (disk full?)");
         result.fetchedBytes += len;
+        reportDownloaded(len);
     }
     out.close();
     repo.verify(d, part);                                            // the whole file, not just its pieces

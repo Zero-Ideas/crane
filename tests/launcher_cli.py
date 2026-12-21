@@ -182,6 +182,9 @@ args = ["--help"]
     plan=run("plan","admin","studio")
     run("apply",plan["approval"],"admin","studio")
     run("install",*args,review["approval"])
+    logs=list(base.rglob("packages.log"))
+    assert logs and "Installing studio.atlas" in logs[0].read_text(encoding="utf-8"), logs
+    assert "Finished" in logs[0].read_text(encoding="utf-8")
     assert run("updates",repo,root)==[]
     item=run("list")[0]
     assert item["page"]["summary"]=="Signed page"

@@ -2,6 +2,7 @@
 // commands (the launcher dispatches them here once Packages is active) and its window is the library the desktop
 // opens from the Packages menu.
 #include "module_impl.hpp"
+#include "progress_ui.hpp"
 #include "shared.hpp"
 #include "library.hpp"
 #include "studio.hpp"
@@ -14,10 +15,21 @@ namespace ui=ImGui;
 
 struct Packages final:module::Feature {
     fs::path home=module::featureHome;
+    // Installs and update downloads are jobs: their bytes and steps go to the window's progress (or, from the
+    // command line, a local one) and to <feature home>/logs/packages.log.
     json run(const Args& a)override{
         check(!a.empty(),"Choose a command");
         Lease lease(home,"packages");
-        return execute(a);
+        auto cmd=a[0];
+        if(cmd!="install"&&cmd!="activate"&&cmd!="updates"&&cmd!="refresh-subscriptions")return execute(a);
+        auto what=cmd=="install"&&a.size()>3?"Installing "+a[3]:cmd=="activate"&&a.size()>3?"Applying the update to "+a[3]:
+                  std::string("Checking subscriptions");
+        release::Progress local;
+        auto* p=release::current?release::current:&local;
+        p->begin(what,home/"logs"/"packages.log");
+        release::Reporting reporting(p);
+        try{auto r=execute(a);p->end("Finished");return r;}
+        catch(const std::exception& e){p->end(std::string("Failed: ")+e.what());throw;}
     }
     json execute(const Args& a){
         Params p{a};
@@ -135,7 +147,9 @@ struct Packages final:module::Feature {
     }
 
     // The library window.
+    release::Progress progress;   // declared before the runner, which may still be reporting to it as it closes
     module::Runner runner;
+    Packages(){runner.progress=&progress;}
     bool open=false,listed=false;
     json apps,review;
     uint64_t nextRefresh=0;
@@ -238,6 +252,7 @@ struct Packages final:module::Feature {
         }
         ui::EndDisabled();
         if(!runner.status.empty()){ui::Spacing();line(runner.status);}
+        progress_ui::panel(progress,utf8(home/"logs"/"packages.log"));
         ui::End();
     }
 };

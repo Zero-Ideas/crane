@@ -1,4 +1,5 @@
 #include "archive.hpp"
+#include "progress.hpp"
 #include "codec.hpp"
 #include "download.hpp"
 #include <algorithm>
@@ -57,6 +58,7 @@ struct Sink {
         written += n;
         if (written > limit) bad("an entry is larger than it declared");
         out.write((const char*)data, (std::streamsize)n);
+        release::reportInstalled(n);                       // unpacked bytes, against the inventory total
         crypto_hash_sha256_update(&st, data, n);
         crc = crc32(crc, data, (uInt)n);
     }

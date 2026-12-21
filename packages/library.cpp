@@ -1,4 +1,5 @@
 #include "library.hpp"
+#include "progress.hpp"
 #include "json.hpp"
 #include <algorithm>
 #include <fstream>
@@ -158,7 +159,10 @@ void downloadUpdate(const Update& u,tuf::Repository& repo,const tuf::Session& se
     if(tuf::sha256Hex(tuf::canonical(tuf::parse(f.lock.dump())))!=u.release)
         throw Error(Err::Repository,"Release lock digest mismatch");
     if(!u.installed.empty())release::requireUpgrade(u.installed,u.available);
+    release::reportTotal((uint64_t)f.resolved.build.length);
+    release::reportLog("Downloading update " + u.subscription.package + " " + u.available);
     release::Stager(repo,source,staging).stage(f.resolved.build);
+    release::reportLog("Downloaded " + u.subscription.package + " " + u.available + "; install it from the library");
 }
 
 Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader, release::TargetSource& source,
@@ -168,8 +172,11 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
         throw Error(Err::Stale, "this release changed since you reviewed it. Review it again", package);
     PackageId id{f.pkg.publisher, package, branch};
     if (auto current = store.receipt(id); current && !allowDowngrade) release::requireUpgrade(current->version, version);
+    release::reportTotal((uint64_t)f.resolved.build.length);
+    release::reportLog("Downloading " + package + " " + version + " (" + release::byteText((uint64_t)f.resolved.build.length) + ")");
     release::Stager stager(repo, source, staging);
     auto staged = stager.stage(f.resolved.build);
+    release::reportLog("Downloaded and verified " + f.resolved.artifact.file);
     Payload payload;
     payload.file = staged.file; payload.fileName = f.resolved.artifact.file; payload.digest = f.resolved.build.sha256;
     auto custom = tuf::parse(f.resolved.build.custom.empty() ? "{}" : f.resolved.build.custom);
@@ -181,6 +188,10 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
         payload.inventory.push_back({path->s, (uint64_t)size->i, sum->s});
     }
     payload.entry = !f.resolved.artifact.entry.empty() ? f.resolved.artifact.entry : f.pkg.entry;
+    uint64_t unpacked = 0;
+    for (auto& i : payload.inventory) unpacked += i.size;
+    release::reportInstallTotal(unpacked ? unpacked : (uint64_t)f.resolved.build.length);
+    release::reportLog("Installing " + std::to_string(payload.inventory.size()) + " files (" + release::byteText(unpacked) + ")");
     auto result = store.install(id, f.pkg, payload, [&] {
         if(auto current=store.receipt(id);current&&!allowDowngrade) release::requireUpgrade(current->version,version);
         repo.revalidate(f.resolved.manifest);
@@ -188,6 +199,12 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
         source.commitCheck();
     });
     stager.discard(f.resolved.build);
+    if (release::current) {                                  // a single file is copied, not unpacked: count it here
+        auto s = release::current->snapshot();
+        if (s.installed < s.installTotal) release::reportInstalled(s.installTotal - s.installed);
+    }
+    release::reportLog(result == Activation::Active ? "Installed " + package + " " + version
+                                                    : "Downloaded " + package + " " + version + "; it is applied when the application exits");
     return result;
 }
 

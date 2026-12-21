@@ -90,10 +90,17 @@ struct Panel {
         exitCode=mode.fromCrane?code:0;
         frame.closeRequested=true;
     }
-    void runAsync(std::function<json()> work){
+    release::Progress progress;   // the running or last job: bytes and log, shown under the status line
+    fs::path logFile(){return c.home/"logs"/"install.log";}
+    void runAsync(std::function<json()> work,std::string label="Working"){
         if(pending.valid())return;
-        status="Working...";
-        pending=std::async(std::launch::async,std::move(work));
+        status=label+"...";
+        progress.begin(label,logFile());
+        pending=std::async(std::launch::async,[this,work=std::move(work)]{
+            release::Reporting reporting(&progress);
+            try{auto r=work();progress.end("Finished");return r;}
+            catch(const std::exception& e){progress.end(std::string("Failed: ")+e.what());throw;}
+        });
     }
     // Apply in one step: plan the selection, apply it if nothing blocks it, then (re)start Crane with the result.
     void apply(){
@@ -107,7 +114,7 @@ struct Panel {
                 c.run(a);
             }
             return json{{"kind","apply"},{"changed",!p["steps"].empty()}};
-        });
+        },"Applying module changes");
     }
     void poll(){
         if(!pending.valid()||pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
@@ -147,7 +154,7 @@ struct Panel {
             auto r=c.run(args);
             if(args[0]=="check-update"||args[0]=="update")return json{{"kind","update"},{"cmd",args[0]},{"result",r}};
             return r;
-        });
+        },std::string(label));
     }
     void menu(SDL_Window* window){
         if(!ui::BeginMenuBar())return;
@@ -184,7 +191,7 @@ struct Panel {
         if(!inInstallFolder&&!mode.fromCrane){
             bool bare=offered.components.empty();   // sent on its own: everything comes from the channel
             if(bigButton(bare?"Download and install Crane":"Install Crane"))
-                runAsync([this]{installCrane(c,desktopIcon);return json{{"kind","install"}};});
+                runAsync([this]{installCrane(c,desktopIcon);return json{{"kind","install"}};},"Installing Crane");
             ui::TextDisabled("Gets the newest Crane%s, checks its signatures and installs it to %s for you only. No administrator rights needed.",
                              hasChannel()?" from GitHub":"",utf8(installDir()).c_str());
             ui::Checkbox("Desktop shortcut",&desktopIcon);
@@ -240,9 +247,12 @@ struct Panel {
     void maintenanceSection(){
         pollCheck();
         ui::SeparatorText("Updates");
-        ui::Text("Crane %s",version().c_str());
-        ui::SameLine();
-        ui::TextDisabled(installed.value("downloaded",false)?"(downloaded update)":"(from releases/%s)",installed.value("platform","").c_str());
+        if(version()=="unknown")ui::Text("Crane is not downloaded yet");   // a launcher sent on its own
+        else{
+            ui::Text("Crane %s",version().c_str());
+            ui::SameLine();
+            ui::TextDisabled(installed.value("downloaded",false)?"(downloaded update)":"(from releases/%s)",installed.value("platform","").c_str());
+        }
         if(!hasChannel())note("This build has no update channel. Updates come from a newer releases folder.");
         else{
             ui::BeginDisabled(checking.valid());
@@ -251,7 +261,7 @@ struct Panel {
             if(offer.is_object()&&offer.value("update",false)){
                 ui::SameLine();
                 std::string label="Download "+offer["available"].get<std::string>()+" and restart";
-                if(ui::Button(label.c_str()))runAsync([this]{c.run({"release-download"});return json{{"kind","download"}};});
+                if(ui::Button(label.c_str()))runAsync([this]{c.run({"release-download"});return json{{"kind","download"}};},"Updating Crane");
             }
             if(!updateStatus.empty()){ui::SameLine();ui::TextDisabled("%s",updateStatus.c_str());}
             note("Every downloaded file is checked against Crane's signing keys before it is used.");
@@ -285,7 +295,7 @@ struct Panel {
             float em=ui::GetFontSize();
             if(ui::Button("Roll back",{9*em,0})){
                 Args a{"rollback",installRoot,kind,"--confirm"};
-                runAsync([this,a]{return c.run(a);});ui::CloseCurrentPopup();
+                runAsync([this,a]{return c.run(a);},"Rolling back");ui::CloseCurrentPopup();
             }
             ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
             ui::EndPopup();
@@ -337,6 +347,9 @@ struct Panel {
         launchButton();
         ui::Spacing();
         ui::TextWrapped("%s",status.c_str());
+        ui::EndDisabled();
+        progress_ui::panel(progress,utf8(logFile()));   // never greyed out: it is what you watch while you wait
+        ui::BeginDisabled(pending.valid());
         ui::Spacing();
         featuresSection();
         ui::Spacing();

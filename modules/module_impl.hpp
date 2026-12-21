@@ -6,6 +6,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "json.hpp"
+#include "progress.hpp"
 #include <sodium.h>
 #include <chrono>
 #include <cstring>
@@ -42,11 +43,12 @@ struct Runner {
     std::future<json> pending;
     Args sent;
     std::string status;
+    crane::release::Progress* progress=nullptr;   // when set, commands report bytes and log lines to it
     bool busy() const {return pending.valid();}
     void send(Args args){
         if(pending.valid())return;
         sent=args;status="Working...";
-        pending=std::async(std::launch::async,[args]{return feature->run(args);});
+        pending=std::async(std::launch::async,[args,p=progress]{crane::release::Reporting r(p);return feature->run(args);});
     }
     // True once, with the finished command in `sent` and its reply in `out`. Failures land in status.
     bool poll(json& out){

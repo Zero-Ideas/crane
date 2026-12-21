@@ -8,6 +8,7 @@
 #include "slots.hpp"
 #include "update.hpp"
 #include "releases.hpp"
+#include "progress.hpp"
 #include <SDL3/SDL.h>
 #include <ctime>
 #include <map>
@@ -87,9 +88,13 @@ struct Builtins:features::ModuleOps {
         fs::create_directories(dir);
         if(fresh)created.push_back(dir);
         auto tmp=dest;tmp+=".partial";
+        auto size=fs::file_size(source);
+        release::reportTotal(size);release::reportDownloaded(size);   // already on this computer
+        release::reportLog("Installing module "+std::string(b->title)+" ("+release::byteText(size)+")");
         fs::copy_file(source,tmp,fs::copy_options::overwrite_existing);
         check(mods::sha256File(tmp)==s.digest,"Module copy failed verification: "+s.id);
         fs::rename(tmp,dest);
+        release::reportInstalled(size);
         return dest;
     }
     void install(const features::Step& s)override{place(s);}
@@ -114,6 +119,7 @@ struct Builtins:features::ModuleOps {
 };
 struct Console {
     fs::path home;
+    bool countInstall=true;   // false while the installer downloads: its own copy into place is the install
     fs::path engineHome;
     features::Store store;
 #include "maintenance.inl"
@@ -198,6 +204,7 @@ struct Console {
     json channel(const Args& a){
         auto src=updateSource();
         check(src.has_value(),"This Crane build has no update channel.");
+        release::reportLog("Checking "+src->location+" for the newest Crane");
         std::unique_ptr<Opened> opened;
         try{opened=std::make_unique<Opened>(src->location,src->anchor,home/"trust");}
         catch(const tuf::Error& e){
@@ -217,10 +224,15 @@ struct Console {
         bool newer=!current||release::compareVersions(offered.version,current->version)>0;
         json out={{"current",current?json(current->version):json(nullptr)},{"available",offered.version},{"update",newer},{"platform",base}};
         if(a[0]=="release-check")return out;
-        if(!newer){out["status"]="up to date";return out;}
+        if(!newer){out["status"]="up to date";release::reportLog("Crane "+offered.version+" is already the newest");return out;}
+        release::reportLog("Crane "+offered.version+" is available"+(current?" (this computer has "+current->version+")":""));
         auto dest=downloadRoot(home)/fs::u8path(offered.version);
         uint64_t fetched=0;
-        if(!fs::exists(dest/"complete")){
+        if(fs::exists(dest/"complete"))release::reportLog("Crane "+offered.version+" was already downloaded");
+        else{
+            uint64_t size=0;for(auto& [n,f]:offered.files)size+=f.length;
+            release::reportTotal(size);
+            if(!countInstall)release::reportInstallTotal(size);   // the installer measures its own copy, not this one
             fs::create_directories(dest);
             release::Stager stager(*o.repo,o.targets,home/"staging"/"releases");
             for(auto& [name,f]:offered.files){
@@ -228,8 +240,10 @@ struct Console {
                 auto d=o.repo->lookup(o.session,target);
                 check(d.found,"The channel does not sign "+target);
                 check(d.descriptor.sha256==f.sha256,"release.json and the signed metadata disagree about "+name);
+                release::reportLog("Downloading "+name+" ("+release::byteText((uint64_t)d.descriptor.length)+")");
                 auto staged=stager.stage(d.descriptor);
                 fetched+=staged.fetchedBytes;
+                release::reportLog("Verified "+name+" against the signed release");
                 auto file=dest/fs::u8path(name),tmp=file;tmp+=".partial";
                 fs::copy_file(staged.file,tmp,fs::copy_options::overwrite_existing);
                 o.repo->verify(d.descriptor,tmp);
@@ -238,6 +252,7 @@ struct Console {
                 fs::permissions(file,fs::perms::owner_exec,fs::perm_options::add);
 #endif
                 stager.discard(d.descriptor);
+                if(countInstall)release::reportInstalled((uint64_t)d.descriptor.length);
             }
             {std::ofstream(dest/"release.json",std::ios::binary)<<text;}
             {std::ofstream(dest/"complete")<<"1";}
@@ -248,7 +263,7 @@ struct Console {
         std::sort(downloads.begin(),downloads.end(),[](auto& x,auto& y){return release::compareVersions(x.version,y.version)>0;});
         for(size_t i=2;i<downloads.size();++i){std::error_code ec;fs::remove_all(downloads[i].dir,ec);}
         out["downloaded"]=fetched;out["status"]="downloaded";
-        out["modules"]=sync();
+        out["modules"]=countInstall?sync():json::array();   // the installer leaves this to the installed launcher
         return out;
     }
 };

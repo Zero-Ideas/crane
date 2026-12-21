@@ -82,6 +82,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert got["status"] == "downloaded" and got["downloaded"] > 0, got
     cache = profile / "releases" / host_os / host_cpu / "9.0.0"
     assert (cache / "complete").exists()
+    log = (profile / "logs" / "install.log").read_text(encoding="utf-8")
+    assert "Downloading" in log and "Verified" in log and "Finished" in log, log
     for name, meta in manifest["files"].items():
         assert hashlib.sha256((cache / name).read_bytes()).hexdigest() == meta["sha256"], name
     info = run("release-info")
@@ -120,6 +122,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert p.returncode == 0, (p.stdout, p.stderr)
         done = json.loads(p.stdout)
         assert done["version"] == "9.0.0" and done["downloaded"] and done["channel_problem"] is None, done
+        log = (tmp / "friend" / "logs" / "install.log").read_text(encoding="utf-8")
+        assert "Installing Crane" in log and "Installed" in log and "Finished" in log, log
         for name, meta in manifest["files"].items():
             assert hashlib.sha256((target / "releases" / host_os / host_cpu / name).read_bytes()).hexdigest() == meta["sha256"], name
         assert (target / launcher.name).read_bytes() == (staged / launcher.name).read_bytes()
@@ -134,6 +138,7 @@ with tempfile.TemporaryDirectory() as tmp:
     p = subprocess.run([sent / launcher.name, "--profile", tmp / "friend2", "install-crane"], capture_output=True, text=True,
                        timeout=60, env=dict(env_install, CRANE_UPDATE_SOURCE=str(tmp / "missing-channel")), cwd=tmp)
     assert p.returncode != 0 and "Could not download Crane" in p.stderr, p.stderr
+    assert "Failed:" in (tmp / "friend2" / "logs" / "install.log").read_text(encoding="utf-8")
 
     # A file changed in the channel after signing is refused and nothing is marked complete.
     target = repo / "targets" / host_os / host_cpu / "9.0.0" / module

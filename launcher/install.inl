@@ -115,11 +115,19 @@ static json installCrane(Console& c,bool desktop){
     json fetched=nullptr;
     std::string offline;
     if(updateSource()){
+        c.countInstall=false;
+        struct Restore{Console& c;~Restore(){c.countInstall=true;}} restore{c};
         try{fetched=c.run({"release-download"});}
-        catch(const std::exception& e){offline=e.what();}
+        catch(const std::exception& e){offline=e.what();release::reportLog("Could not download: "+offline);}
     }else offline="this launcher has no update channel";
     auto set=activeSet(launcherHome);
     check(set.has_value(),"Could not download Crane ("+offline+"), and there is no releases/"+platformPath()+" folder beside the launcher.");
+    uint64_t setSize=0;for(auto& [n,f]:set->files)setSize+=f.length;
+    if(!release::current||!release::current->snapshot().total){   // nothing was downloaded: the files are here already
+        release::reportTotal(setSize);release::reportDownloaded(setSize);
+        release::reportLog("Using Crane "+set->version+" from "+utf8(set->dir));
+    }
+    release::reportLog("Installing Crane "+set->version+" into "+utf8(target));
     auto dest=target/"releases"/platformDir();
     fs::create_directories(dest);
     // Files an older installation had that this version no longer ships.
@@ -139,7 +147,11 @@ static json installCrane(Console& c,bool desktop){
 #endif
         bytes+=fs::file_size(to,ec);
     };
-    for(auto& [name,f]:set->files)place(set->file(name),dest/fs::u8path(name),f.sha256);
+    for(auto& [name,f]:set->files){
+        place(set->file(name),dest/fs::u8path(name),f.sha256);
+        release::reportInstalled(f.length);
+        release::reportLog("Installed "+name+" ("+release::byteText(f.length)+", verified)");
+    }
     {std::ifstream in(set->dir/"release.json",std::ios::binary);std::ofstream out(dest/"release.json",std::ios::binary);out<<in.rdbuf();}
     // The launcher from the set when it has one, so an old launcher installs the new one; else this one.
     if(set->has(LauncherFile))place(set->file(LauncherFile),target/LauncherFile,set->files.at(LauncherFile).sha256);
@@ -152,8 +164,10 @@ static json installCrane(Console& c,bool desktop){
     json shortcuts=json::array();
 #ifdef _WIN32
     makeShortcut(startShortcut(),target/LauncherFile);shortcuts.push_back(utf8(startShortcut()));
+    release::reportLog("Added the Start menu shortcut");
     if(desktop){makeShortcut(desktopShortcut(),target/LauncherFile);shortcuts.push_back(utf8(desktopShortcut()));}
     registerApp(target,set->version,bytes);
+    release::reportLog("Added Crane to Settings > Apps");
 #else
     (void)desktop;
 #ifndef __APPLE__

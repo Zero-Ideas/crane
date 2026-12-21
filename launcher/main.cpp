@@ -10,6 +10,7 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "chrome.hpp"
+#include "progress_ui.hpp"
 #include <future>
 #include <fstream>
 #ifdef _WIN32
@@ -131,6 +132,13 @@ int main(int argc,char** argv)try{
         return gui(test,true,{});
     }
     Console c(root,engineHome);
+    // Installs, updates and module changes from the command line are logged like the window's: <launcher home>/logs.
+    auto logged=[&](const std::string& what,auto&& work)->json{
+        release::Progress p;p.begin(what,root/"logs"/"install.log");
+        release::Reporting reporting(&p);
+        try{json j=work();p.end("Finished");return j;}
+        catch(const std::exception& e){p.end(std::string("Failed: ")+e.what());throw;}
+    };
     if(args.empty()&&fs::exists(seenMarker(root))){
         try{c.sync();}catch(const std::exception&){}   // modules follow the active release set; Crane reports problems
         auto why=startCrane(root,customProfile?root:engineHome,customProfile);
@@ -156,7 +164,7 @@ int main(int argc,char** argv)try{
     }
     if(args[0]=="install-crane"){   // install-crane [--desktop-shortcut]   ("install" is a Packages command)
         check(args.size()==1||(args.size()==2&&args[1]=="--desktop-shortcut"),"install-crane takes only --desktop-shortcut");
-        std::cout<<installCrane(c,args.size()==2).dump(2)<<std::endl;
+        std::cout<<logged("Installing Crane",[&]{return installCrane(c,args.size()==2);}).dump(2)<<std::endl;
         return 0;
     }
     if(args[0]=="--uninstall"){   // Settings > Apps > Uninstall
@@ -168,7 +176,10 @@ int main(int argc,char** argv)try{
         check(args.size()==1||(args.size()==2&&args[1]=="--from-crane"),"--features takes only --from-crane");
         return gui(c,false,{args.size()==2,customProfile,{}});
     }
-    std::cout<<c.run(args).dump(2)<<std::endl;
+    if(args[0]=="apply"||args[0]=="release-download"||args[0]=="sync")
+        std::cout<<logged(args[0]=="apply"?"Applying module changes":args[0]=="sync"?"Matching modules to this release":"Updating Crane",
+                          [&]{return c.run(args);}).dump(2)<<std::endl;
+    else std::cout<<c.run(args).dump(2)<<std::endl;
     return 0;
 }catch(std::exception const& e){
     std::cerr<<nlohmann::json{{"error",e.what()}}.dump()<<std::endl;return 1;
