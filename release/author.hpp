@@ -27,7 +27,8 @@ struct TargetFileEntry { int64_t length = 0; std::string sha256, custom; };   //
 class Author {
     fs::path repo_;
     AuthorKeys keys_;
-    int64_t now_, lifetime_;
+    int64_t now_, lifetime_, timestampLifetime_ = 0;
+    bool timeVersions_ = false;
     struct State;
     std::unique_ptr<State> s_;
 public:
@@ -42,10 +43,17 @@ public:
     std::vector<std::string> paths() const;            // every target path, sorted
     // Signs and writes a new generation: publisher role, snapshot, timestamp. Versions only ever go up.
     void commit();
+    // The timestamp gets its own, shorter lifetime and a version of at least the current time, so a timestamp
+    // re-signed elsewhere in between (refreshTimestamp) never has a higher version than the next commit.
+    void timestampPolicy(int64_t lifetimeSeconds, bool timeVersions) { timestampLifetime_ = lifetimeSeconds; timeVersions_ = timeVersions; }
     fs::path metadata() const { return repo_ / "metadata"; }
     fs::path targets() const { return repo_ / "targets"; }
     std::string anchor() const;                         // the initial root, to be provisioned out of band
 };
+
+// Re-signs metadata/timestamp.json for the same snapshot with only the timestamp key: a new version of at least
+// `now`, valid for `lifetimeSeconds`. Returns the new file's bytes. Lets a timestamp stay fresh between releases.
+std::string refreshTimestamp(const std::string& current, const KeyPair& timestampKey, int64_t now, int64_t lifetimeSeconds);
 
 // Read-only sources over a repository folder. They fit the same interfaces a network source would.
 class DirSource : public tuf::Source {

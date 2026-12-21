@@ -159,6 +159,7 @@ void Author::commit() {
         return json{{"_type", type}, {"spec_version", "1.0.31"}, {"version", version}, {"expires", iso(expires)}};
     };
     ++s_->publisher; ++s_->targets; ++s_->snapshot; ++s_->timestamp;
+    if (timeVersions_) s_->timestamp = std::max(s_->timestamp, now_);
     json t = common("targets", s_->publisher);
     t["targets"] = json::object();
     for (auto& [path, e] : s_->entries) {
@@ -170,13 +171,14 @@ void Author::commit() {
     json top = common("targets", s_->targets);
     top["targets"] = json::object();
     top["delegations"] = {{"keys", {{keys_.publisher.id(), keyObject(keys_.publisher)}}},
-                          {"roles", json::array({{{"name", "publisher"}, {"keyids", json::array({keys_.publisher.id()})}, {"threshold", 1}, {"terminating", true}, {"paths", json::array({"*/*/*"})}}})}};
+                          {"roles", json::array({{{"name", "publisher"}, {"keyids", json::array({keys_.publisher.id()})}, {"threshold", 1}, {"terminating", true}, {"paths", json::array({"*/*/*", "*/*/*/*"})}}})}};
     auto topBytes = signEnvelope(top, {&keys_.targets});
     json sn = common("snapshot", s_->snapshot);
     sn["meta"] = {{"targets.json", {{"version", s_->targets}, {"length", topBytes.size()}, {"hashes", hashesOf(topBytes)}}},
                   {"publisher.json", {{"version", s_->publisher}, {"length", publisher.size()}, {"hashes", hashesOf(publisher)}}}};
     auto snapBytes = signEnvelope(sn, {&keys_.snapshot});
     json ts = common("timestamp", s_->timestamp);
+    if (timestampLifetime_ > 0) ts["expires"] = iso(now_ + timestampLifetime_);
     ts["meta"] = {{"snapshot.json", {{"version", s_->snapshot}, {"length", snapBytes.size()}, {"hashes", hashesOf(snapBytes)}}}};
     auto tsBytes = signEnvelope(ts, {&keys_.timestamp});
     // Write order matters to readers: versioned files first, the timestamp that points at them last.
@@ -185,6 +187,15 @@ void Author::commit() {
     writeAtomic(metadata() / (std::to_string(s_->snapshot) + ".snapshot.json"), snapBytes);
     writeAtomic(repo_ / "author-state.json", s_->toJson().dump(2));
     writeAtomic(metadata() / "timestamp.json", tsBytes);
+}
+
+std::string refreshTimestamp(const std::string& current, const KeyPair& key, int64_t now, int64_t lifetime) {
+    auto doc = json::parse(current, nullptr, false);
+    if (doc.is_discarded() || !doc.contains("signed") || doc["signed"].value("_type", "") != "timestamp") storage("not a timestamp file");
+    json body = doc["signed"];
+    body["version"] = std::max<int64_t>(body.value("version", int64_t(0)) + 1, now);
+    body["expires"] = iso(now + lifetime);
+    return signEnvelope(body, {&key});
 }
 
 tuf::Fetch DirSource::fetch(const std::string& name, size_t maxBytes) {

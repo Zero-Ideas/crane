@@ -71,7 +71,9 @@ struct Opened {
     tuf::Session session;
     release::ReleaseReader reader;
     Opened(const std::string& where,const fs::path& anchorFile,const fs::path& trust)
-        :location(where),anchor{read(anchorFile)},root(tuf::identityOf(anchor)),
+        :Opened(where,tuf::Anchor{read(anchorFile)},trust){}
+    Opened(const std::string& where,tuf::Anchor trusted,const fs::path& trust)
+        :location(where),anchor(std::move(trusted)),root(tuf::identityOf(anchor)),
          online(where.starts_with("https://")||where.starts_with("github:")),
          directory(online?fs::path{}:fs::absolute(fs::u8path(where))),
          local(directory/"metadata"),blobs(directory/"targets"),

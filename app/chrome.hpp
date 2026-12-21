@@ -8,6 +8,12 @@
 #include <cmath>
 namespace crane::chrome {
 namespace ui=ImGui;
+// The launcher's exit code when Crane opened it from Settings > Features and the user applied a module change:
+// Crane restarts itself so it starts with exactly the new module list.
+inline constexpr int RestartCrane=75;
+// The launcher's exit code when the user chose Uninstall from Settings > Features: Crane closes, and a helper the
+// launcher started removes Crane once nothing of it is running.
+inline constexpr int UninstallCrane=76;
 struct Frame {
     SDL_Window* window=nullptr;
     bool custom=false,fullscreen=false,closeRequested=false;

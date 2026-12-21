@@ -1,9 +1,11 @@
 """Install modules through the launcher CLI into a fresh profile, then attach them the way the desktop does."""
-import hashlib, json, subprocess, sys, tempfile
+import hashlib, json, platform, subprocess, sys, tempfile
 from pathlib import Path
 
 launcher, check = map(lambda s: Path(s).resolve(), sys.argv[1:3])
-bundle = launcher.parent / "modules"
+host_os = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+host_cpu = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine().lower()]
+bundle = launcher.parent / "releases" / host_os / host_cpu         # the release set the build stages
 suffix = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
 
 with tempfile.TemporaryDirectory() as tmp:

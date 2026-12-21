@@ -29,48 +29,122 @@ static bool field(const char* label,char* buf,size_t size,const char* hint=""){
     ui::PushID(label);bool edited=ui::InputTextWithHint("##field",hint,buf,size);ui::PopID();
     return edited;
 }
+struct Mode {
+    bool fromCrane=false;      // opened from Crane's Settings > Features: Crane is running
+    bool customProfile=false;  // started with --profile: Crane gets the same one
+    std::string message;       // shown first, e.g. why Crane could not start
+};
 struct Panel {
     Console& c;
     chrome::Frame& frame;
+    Mode mode;
     features::Profile profile;
-    features::ReleaseSet offered=components();
+    features::ReleaseSet offered=components(moduleSource(c.home));
+    json installed=c.run({"release-info"});   // the active release set and the update channel
+    json offer;                                 // the last release-check answer
+    std::future<json> checking;                 // checks run beside the UI; a download blocks it like an apply
+    std::string updateStatus;
     std::set<std::string> selected;
-    Args sent;
     std::future<json> pending;
-    std::string status="Choose the modules Crane should load, then review the change.";
-    json plan,candidate;
+    std::string status;
+    json candidate;
     char installRoot[80]{},updateRepo[1024]{},updateAnchor[1024]{};
-    bool self=false,about=false;
-    Panel(Console& client,chrome::Frame& f):c(client),frame(f),profile(c.store.load()),selected(profile.requested){}
+    bool self=false,about=false,askUninstall=false;
+    Removal removal;
+    int exitCode=0;
+    Panel(Console& client,chrome::Frame& f,Mode m):c(client),frame(f),mode(std::move(m)),profile(c.store.load()),selected(profile.requested){
+        status=!mode.message.empty()?mode.message:mode.fromCrane?"Change the modules Crane loads. Apply changes restarts Crane with them.":
+               "Choose the modules you want, then Apply changes, or just Launch Crane. Next time Crane starts directly.";
+        try{if(!c.sync().empty()){profile=c.store.load();selected=profile.requested;}}catch(const std::exception&){}
+        startCheck();
+    }
+    bool hasChannel(){return installed.value("channel",json()).is_string();}
+    std::string version(){return installed.value("version",json()).is_string()?installed["version"].get<std::string>():"unknown";}
+    void startCheck(){
+        if(checking.valid()||!hasChannel())return;
+        updateStatus="Checking for updates...";
+        checking=std::async(std::launch::async,[this]{return c.run({"release-check"});});
+    }
+    void pollCheck(){
+        if(!checking.valid()||checking.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        try{
+            offer=checking.get();
+            updateStatus=offer["update"]?"Crane "+offer["available"].get<std::string>()+" is available.":"Crane is up to date.";
+        }catch(const std::exception& e){offer=nullptr;updateStatus=std::string("Could not check for updates: ")+e.what();}
+    }
     bool enabled(const std::string& id){return profile.installed.count(id)&&!profile.disabled.count(id);}
-    void send(Args args){
+    fs::path craneHome(){return mode.customProfile?c.home:c.engineHome;}
+    // Leaves the launcher for Crane: from Crane, closing is enough; otherwise start it first.
+    void launch(int code=0){
+        markSeen(c.home);
+        if(!mode.fromCrane){
+            auto why=startCrane(c.home,craneHome(),mode.customProfile);
+            if(!why.empty()){status=why;return;}
+        }
+        exitCode=mode.fromCrane?code:0;
+        frame.closeRequested=true;
+    }
+    void runAsync(std::function<json()> work){
         if(pending.valid())return;
-        sent=args;status="Working...";
-        pending=std::async(std::launch::async,[this,args]{return c.run(args);});
+        status="Working...";
+        pending=std::async(std::launch::async,std::move(work));
+    }
+    // Apply in one step: plan the selection, apply it if nothing blocks it, then (re)start Crane with the result.
+    void apply(){
+        Args ids(selected.begin(),selected.end());
+        runAsync([this,ids]{
+            Args plan{"plan"};plan.insert(plan.end(),ids.begin(),ids.end());
+            auto p=c.run(plan);
+            if(!p["blockers"].empty())return json{{"kind","apply"},{"blocked",p["blockers"]}};
+            if(!p["steps"].empty()){
+                Args a{"apply",p["approval"].get<std::string>()};a.insert(a.end(),ids.begin(),ids.end());
+                c.run(a);
+            }
+            return json{{"kind","apply"},{"changed",!p["steps"].empty()}};
+        });
     }
     void poll(){
         if(!pending.valid()||pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
         try{
             auto result=pending.get();
-            auto cmd=sent.front();status="Ready.";
-            if(cmd=="plan"){plan=result;status=result["blockers"].empty()?"Review the change below, then apply it.":"This change cannot be applied yet.";}
-            else if(cmd=="apply"){
-                profile=c.store.load();selected=profile.requested;plan=nullptr;
-                status="Modules updated. Crane picks up the change within a few seconds.";
-            }
-            else if(cmd=="check-update"||cmd=="update"){
-                candidate=result;
-                SDL_strlcpy(installRoot,result.at("root").get_ref<const std::string&>().c_str(),sizeof installRoot);
-                status=cmd=="update"?"Trial passed. Start the new version under Offline recovery.":"Update found. Review it before approving.";
-            }
-            else status=result.dump();
+            auto kind=result.value("kind","");
+            if(kind=="apply"){
+                profile=c.store.load();selected=profile.requested;
+                if(result.contains("blocked")){
+                    status="This change cannot be applied:";
+                    for(auto& b:result["blocked"])status+="\n"+b.get<std::string>();
+                    return;
+                }
+                status=result["changed"]?"Modules updated. Starting Crane...":"Nothing changed. Starting Crane...";
+                launch(result["changed"]?chrome::RestartCrane:0);
+            }else if(kind=="download"){
+                installed=c.run({"release-info"});offer=nullptr;
+                offered=components(moduleSource(c.home));profile=c.store.load();selected=profile.requested;
+                updateStatus="Crane "+version()+" is ready.";
+                status=mode.fromCrane?"Updated. Restarting Crane...":"Updated. Starting Crane...";
+                launch(chrome::RestartCrane);
+            }else if(kind=="update"){
+                candidate=result["result"];
+                SDL_strlcpy(installRoot,candidate.at("root").get_ref<const std::string&>().c_str(),sizeof installRoot);
+                status=result["cmd"]=="update"?"Trial passed. Start the new version under Offline recovery.":"Update found. Review it before approving.";
+            }else status=result.dump();
         }catch(const std::exception& e){status=e.what();}
     }
-    void button(const char* label,Args args){if(ui::Button(label))send(args);}
+    void command(const char* label,Args args){
+        if(!ui::Button(label))return;
+        runAsync([this,args]{
+            auto r=c.run(args);
+            if(args[0]=="check-update"||args[0]=="update")return json{{"kind","update"},{"cmd",args[0]},{"result",r}};
+            return r;
+        });
+    }
     void menu(SDL_Window* window){
         if(!ui::BeginMenuBar())return;
         if(ui::BeginMenu("File")){
+            if(ui::MenuItem(mode.fromCrane?"Back to Crane":"Launch Crane"))launch();
             if(ui::MenuItem("Open profile folder"))explore(c.home,window);
+            ui::Separator();
+            if(ui::MenuItem("Uninstall Crane..."))askUninstall=true;
             ui::Separator();
             if(ui::MenuItem("Exit"))frame.closeRequested=true;
             ui::EndMenu();
@@ -84,6 +158,17 @@ struct Panel {
             ui::EndMenu();
         }
         ui::EndMenuBar();
+    }
+    // The main action, larger than everything else so it reads first.
+    void launchButton(){
+        float em=ui::GetFontSize();
+        ui::PushFont(nullptr,em*1.5f);
+        ui::PushStyleColor(ImGuiCol_Button,ui::GetStyleColorVec4(ImGuiCol_ButtonHovered));
+        ui::PushStyleColor(ImGuiCol_ButtonHovered,ui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        bool go=ui::Button(mode.fromCrane?"Back to Crane":"Launch Crane",{-1,ui::GetFontSize()*2.6f});
+        ui::PopStyleColor(2);ui::PopFont();
+        if(go)launch();
+        if(!mode.fromCrane)ui::TextDisabled("Starts Crane with the modules marked Active below.");
     }
     void featuresSection(){
         ui::SeparatorText("Modules");
@@ -102,7 +187,7 @@ struct Panel {
                 if(it==offered.components.end())continue;
                 ui::PushID(b.id);ui::TableNextRow();ui::TableNextColumn();
                 bool on=selected.count(b.id);
-                if(ui::Checkbox(b.title,&on)){if(on)selected.insert(b.id);else selected.erase(b.id);plan=nullptr;}
+                if(ui::Checkbox(b.title,&on)){if(on)selected.insert(b.id);else selected.erase(b.id);}
                 ui::TableNextColumn();ui::TextUnformatted(b.grant);
                 if(*b.requires_){ui::SameLine();ui::TextDisabled("needs %s",modules::bundled(b.requires_)->title);}
                 ui::TableNextColumn();
@@ -112,61 +197,106 @@ struct Panel {
             }
             ui::EndTable();
         }
-        Args args{"plan"};args.insert(args.end(),selected.begin(),selected.end());
-        button("Review changes",args);
-        if(!plan.is_object())return;
-        ui::SameLine();
-        ui::BeginDisabled(!plan["blockers"].empty()||plan["steps"].empty());
-        if(ui::Button("Apply changes")){
-            args[0]="apply";args.insert(args.begin()+1,plan["approval"].get<std::string>());send(args);
-        }
+        // What Apply changes will do, worked out from the checkboxes. Dependencies are added on apply.
+        std::string add,remove;
+        for(auto& id:selected)if(!profile.requested.count(id))add+=(add.empty()?"":", ")+std::string(modules::bundled(id.c_str())?modules::bundled(id.c_str())->title:id.c_str());
+        for(auto& id:profile.requested)if(!selected.count(id))remove+=(remove.empty()?"":", ")+std::string(modules::bundled(id.c_str())?modules::bundled(id.c_str())->title:id.c_str());
+        bool changed=!add.empty()||!remove.empty();
+        ui::BeginDisabled(!changed);
+        if(ui::Button("Apply changes"))apply();
         ui::EndDisabled();
-        if(plan["steps"].empty()&&plan["blockers"].empty()){ui::SameLine();ui::TextDisabled("Nothing to change");}
-        if(beginSection("Plan")){
-            ui::TableNextColumn();
-            ui::TextUnformatted("Changes");ui::Spacing();
-            for(auto& s:plan["steps"])ui::BulletText("%s",s.get_ref<const std::string&>().c_str());
-            for(auto& s:plan["required"])note((s.get<std::string>()+" is added because another module needs it").c_str());
-            if(plan["steps"].empty())ui::TextDisabled("None");
-            ui::TableNextColumn();
-            ui::TextUnformatted("Permissions and blockers");ui::Spacing();
-            for(auto& s:plan["permissions"])ui::BulletText("%s",s.get_ref<const std::string&>().c_str());
-            for(auto& s:plan["blockers"])ui::TextWrapped("%s",s.get_ref<const std::string&>().c_str());
-            if(plan["permissions"].empty()&&plan["blockers"].empty())ui::TextDisabled("No new permissions");
-            endSection();
+        ui::SameLine();
+        if(!changed)ui::TextDisabled("Tick or clear modules to change them.");
+        else{
+            std::string what=(add.empty()?"":"Add "+add)+(!add.empty()&&!remove.empty()?"; ":"")+(remove.empty()?"":"Remove "+remove);
+            ui::TextDisabled("%s, then %s Crane.",what.c_str(),mode.fromCrane?"restart":"start");
         }
     }
     void maintenanceSection(){
-        ui::SeparatorText("Updates and recovery");
+        pollCheck();
+        ui::SeparatorText("Updates");
+        ui::Text("Crane %s",version().c_str());
+        ui::SameLine();
+        ui::TextDisabled(installed.value("downloaded",false)?"(downloaded update)":"(from releases/%s)",installed.value("platform","").c_str());
+        if(!hasChannel())note("This build has no update channel. Updates come from a newer releases folder.");
+        else{
+            ui::BeginDisabled(checking.valid());
+            if(ui::Button("Check for updates"))startCheck();
+            ui::EndDisabled();
+            if(offer.is_object()&&offer.value("update",false)){
+                ui::SameLine();
+                std::string label="Download "+offer["available"].get<std::string>()+" and restart";
+                if(ui::Button(label.c_str()))runAsync([this]{c.run({"release-download"});return json{{"kind","download"}};});
+            }
+            if(!updateStatus.empty()){ui::SameLine();ui::TextDisabled("%s",updateStatus.c_str());}
+            note("Every downloaded file is checked against Crane's signing keys before it is used.");
+        }
+        if(ui::CollapsingHeader("Advanced: other signed repository and recovery"))advancedSection();
+    }
+    void advancedSection(){
         std::string kind=self?"launcher":"core";
         if(!beginSection("Maintenance"))return;
         ui::TableNextColumn();
-        ui::TextUnformatted("Development channel");ui::Spacing();
+        ui::TextUnformatted("Other repository");ui::Spacing();
         bool edit=field("Repository folder or HTTPS",updateRepo,sizeof updateRepo);
         edit|=field("Trusted root file",updateAnchor,sizeof updateAnchor);
         edit|=ui::Checkbox("Update the launcher instead of Crane",&self);
         if(edit)candidate=nullptr;
-        button("Check for update",{"check-update",updateRepo,updateAnchor,kind});
+        command("Check for update",{"check-update",updateRepo,updateAnchor,kind});
         if(candidate.is_object()){
             ui::TextDisabled("%s",candidate.value("file","").c_str());
             ui::TextDisabled("%s bytes   /   sha256 %.16s...",std::to_string(candidate.value("bytes",uint64_t(0))).c_str(),candidate.value("sha256","").c_str());
-            if(!candidate.contains("status"))button("Approve trial and install",{"update",updateRepo,updateAnchor,kind,candidate.at("approval")});
+            if(!candidate.contains("status"))command("Approve trial and install",{"update",updateRepo,updateAnchor,kind,candidate.at("approval")});
         }
         note("A trial run checks every update. Only use an independently verified Crane root.");
         ui::TableNextColumn();
         ui::TextUnformatted("Offline recovery");ui::Spacing();
         field("Repository identity",installRoot,sizeof installRoot);
-        button("Show versions",{"status",installRoot});ui::SameLine();
-        button("Start active version",{"start",installRoot,kind});
+        command("Show versions",{"status",installRoot});ui::SameLine();
+        command("Start active version",{"start",installRoot,kind});
         if(ui::Button("Roll back..."))ui::OpenPopup("Return to previous version?");
         if(ui::BeginPopupModal("Return to previous version?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
             ui::Text("Switch %s back to the previous verified slot?",kind=="core"?"Crane":"the launcher");
             float em=ui::GetFontSize();
-            if(ui::Button("Roll back",{9*em,0})){send({"rollback",installRoot,kind,"--confirm"});ui::CloseCurrentPopup();}
+            if(ui::Button("Roll back",{9*em,0})){
+                Args a{"rollback",installRoot,kind,"--confirm"};
+                runAsync([this,a]{return c.run(a);});ui::CloseCurrentPopup();
+            }
             ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
         endSection();
+    }    void uninstallSection(){
+        ui::SeparatorText("Remove Crane");
+        if(ui::Button("Uninstall Crane..."))askUninstall=true;
+        ui::SameLine();ui::TextDisabled("Removes Crane, this launcher and the modules. You choose what happens to your files.");
+    }
+    void uninstallPopup(){
+        const char* title="Uninstall Crane?";
+        if(askUninstall){ui::OpenPopup(title);askUninstall=false;removal=Removal{};}
+        if(!ui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize))return;
+        float em=ui::GetFontSize();
+        ui::PushTextWrapPos(ui::GetCursorPosX()+em*30);
+        ui::TextUnformatted("This removes:");
+        ui::BulletText("Crane, Crane Launcher and the installed modules");
+        ui::TextDisabled("    in %s",utf8(selfPath().parent_path()).c_str());
+        ui::BulletText("Starting Crane at sign-in, if it was turned on");
+        ui::Spacing();
+        ui::Checkbox("Also delete my Crane settings and history",&removal.data);
+        ui::TextDisabled("Display name, transfer history, resume records, networks and applications installed with Packages.");
+        ui::Checkbox("Also delete received files",&removal.received);
+        ui::TextDisabled("%s",utf8(craneHome()/"Cache"/"Received").c_str());
+        if(mode.fromCrane){ui::Spacing();ui::TextWrapped("Crane will close first. Unfinished transfers stop.");}
+        ui::PopTextWrapPos();
+        ui::Spacing();
+        if(ui::Button("Uninstall",{9*em,0})){
+            auto why=scheduleUninstall(c.home,craneHome(),mode.customProfile,removal,mode.fromCrane);
+            if(why.empty()){exitCode=mode.fromCrane?chrome::UninstallCrane:0;frame.closeRequested=true;}
+            else status=why;
+            ui::CloseCurrentPopup();
+        }
+        ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
+        ui::EndPopup();
     }
     void draw(SDL_Window* window){
         poll();
@@ -178,30 +308,34 @@ struct Panel {
             ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoBringToFrontOnFocus|ImGuiWindowFlags_MenuBar);
         menu(window);
         ui::Spacing();
-        ui::TextUnformatted("Crane Launcher");ui::SameLine();ui::TextDisabled("%s",utf8(c.home).c_str());
-        ui::Spacing();
         ui::BeginDisabled(pending.valid());
+        launchButton();
+        ui::Spacing();
+        ui::TextWrapped("%s",status.c_str());
+        ui::Spacing();
         featuresSection();
         ui::Spacing();
         maintenanceSection();
+        ui::Spacing();
+        uninstallSection();
         ui::EndDisabled();
-        ui::Spacing();ui::Separator();
-        ui::TextWrapped("%s",status.c_str());
+        uninstallPopup();
         if(about){ui::OpenPopup("About Crane Launcher");about=false;}
         if(ui::BeginPopupModal("About Crane Launcher",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-            ui::TextUnformatted("Crane Launcher 0.1   /   C++20 + Dear ImGui\n\nInstalls the modules Crane attaches to and keeps Crane up to date.\nModules are verified by SHA-256 before Crane loads them.");
+            ui::Text("Crane Launcher %s   /   C++20 + Dear ImGui\n\nInstalls the modules Crane attaches to and keeps Crane up to date.\nModules are verified by SHA-256 before Crane loads them.",CRANE_VERSION);
+            ui::TextDisabled("Profile   %s",utf8(c.home).c_str());
             if(ui::Button("Close"))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
         ui::End();
     }
 };
-int gui(Console& c,bool smoke){
+int gui(Console& c,bool smoke,Mode mode){
     check(SDL_Init(SDL_INIT_VIDEO),SDL_GetError());
     // The same window setup as the desktop (app.cpp run()).
     float scale=SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     if(scale<=0)scale=1;
-    auto window=SDL_CreateWindow("Crane Launcher",int(780*scale),int(620*scale),
+    auto window=SDL_CreateWindow("Crane Launcher",int(780*scale),int(660*scale),
         SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY|SDL_WINDOW_HIDDEN);
     check(window,SDL_GetError());
     SDL_SetWindowMinimumSize(window,600,420);
@@ -217,14 +351,14 @@ int gui(Console& c,bool smoke){
     if(!smoke)SDL_ShowWindow(window);
     int result=0;
     {
-        Panel p(c,frame);
+        Panel p(c,frame,std::move(mode));
         for(;;){
             SDL_Event e;
             while(SDL_PollEvent(&e)){
                 ImGui_ImplSDL3_ProcessEvent(&e);
                 if(e.type==SDL_EVENT_QUIT||e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED)frame.closeRequested=true;
             }
-            if(frame.closeRequested)break;
+            if(frame.closeRequested&&!p.pending.valid()){SDL_HideWindow(window);break;}   // never abandon an apply halfway
             if(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED){p.poll();SDL_Delay(80);continue;}
             frame.fullscreen=SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN;
             ImGui_ImplSDLRenderer3_NewFrame();ImGui_ImplSDL3_NewFrame();
@@ -248,6 +382,7 @@ int gui(Console& c,bool smoke){
             }
             SDL_WaitEventTimeout(nullptr,ui::IsAnyItemActive()?8:30);
         }
+        result=p.exitCode;
     }
     ImGui_ImplSDLRenderer3_Shutdown();ImGui_ImplSDL3_Shutdown();ui::DestroyContext();
     SDL_DestroyRenderer(renderer);SDL_DestroyWindow(window);SDL_Quit();return result;

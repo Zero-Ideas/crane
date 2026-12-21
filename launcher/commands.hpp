@@ -7,6 +7,7 @@
 #include <sqlite3.h>
 #include "slots.hpp"
 #include "update.hpp"
+#include "releases.hpp"
 #include <SDL3/SDL.h>
 #include <ctime>
 #include <map>
@@ -19,44 +20,48 @@ namespace console {
 using namespace crane;
 namespace mods=crane::modules;
 
-// Modules ship in a "modules" folder beside the launcher executable. The release set is whatever is bundled there,
-// identified by the real SHA-256 of each library, so a feature whose library is missing is simply not offered.
-static fs::path bundleDir(){
-    auto base=SDL_GetBasePath();
-    return base?crane::path(base)/"modules":fs::path{};
-}
-static const std::map<std::string,std::string>& bundledDigests(){
-    static std::map<std::string,std::string> digests=[]{
-        std::map<std::string,std::string> out;
+// Modules install from the active release set (releases.hpp). A build without one falls back to a "modules" folder
+// beside the launcher. Each component's version carries the set's version and the library's digest, so a different
+// build of a module is an upgrade the planner sees.
+struct ModuleSource { fs::path dir; std::string version; std::map<std::string,std::string> digests; };
+static ModuleSource moduleSource(const fs::path& home){
+    ModuleSource m;
+    if(auto s=activeSet(home)){
+        m.dir=s->dir;m.version=s->version;
         for(auto& b:mods::catalog){
-            auto file=bundleDir()/mods::fileName(b);
-            std::error_code ec;
-            if(fs::is_regular_file(file,ec))try{out[b.id]=mods::sha256File(file);}catch(const std::exception&){}
+            auto f=s->files.find(mods::fileName(b));
+            if(f!=s->files.end())m.digests[b.id]=f->second.sha256;
         }
-        return out;
-    }();
-    return digests;
+        return m;
+    }
+    m.dir=executableDir()/"modules";m.version="0";
+    for(auto& b:mods::catalog){
+        auto file=m.dir/mods::fileName(b);
+        std::error_code ec;
+        if(fs::is_regular_file(file,ec))try{m.digests[b.id]=mods::sha256File(file);}catch(const std::exception&){}
+    }
+    return m;
 }
-static features::ReleaseSet components(){
+static features::ReleaseSet components(const ModuleSource& m){
     features::ReleaseSet set;
     auto h=release::detectHost();set.platform=h.os+"-"+h.arch;
     for(auto& b:mods::catalog){
-        auto digest=bundledDigests().find(b.id);
-        if(digest==bundledDigests().end())continue;
+        auto digest=m.digests.find(b.id);
+        if(digest==m.digests.end())continue;
         Args deps;if(*b.requires_)deps.push_back(b.requires_);
-        set.components[b.id]={b.id,"1",digest->second,deps,{},{b.grant}};
+        set.components[b.id]={b.id,m.version+"+"+digest->second.substr(0,12),digest->second,deps,{},{b.grant}};
     }
     return set;
-}
-// Installs bundled modules into <root>/modules/<id>/<sha256>/<file> and keeps <root>/modules/<id>/active.json in
+}// Installs bundled modules into <root>/modules/<id>/<sha256>/<file> and keeps <root>/modules/<id>/active.json in
 // step with the profile. Installed directories are immutable: a new build lands beside the old one, so a desktop
 // that still has the old library attached keeps working until it rescans. Nothing is deleted on removal; the
 // files stay for rollback and user data is never touched.
 struct Builtins:features::ModuleOps {
     fs::path root;
+    ModuleSource from;
     std::map<std::string,std::optional<std::string>> before;   // active records as they were, for undo
     std::vector<fs::path> created;
-    explicit Builtins(fs::path r):root(std::move(r)){}
+    Builtins(fs::path r,ModuleSource m):root(std::move(r)),from(std::move(m)){}
     std::optional<std::string> record(const std::string& id){
         std::error_code ec;
         if(!fs::exists(mods::recordFile(root,id),ec))return std::nullopt;
@@ -72,7 +77,7 @@ struct Builtins:features::ModuleOps {
     }
     fs::path place(const features::Step& s){
         auto b=mods::bundled(s.id);check(b,"Unavailable feature");
-        auto source=bundleDir()/mods::fileName(*b);
+        auto source=from.dir/mods::fileName(*b);
         check(fs::is_regular_file(source)&&mods::sha256File(source)==s.digest,"Incompatible component: "+s.id);
         if(!mods::providesLibrary(*b))return {};   // a capability of another module
         auto dir=root/"modules"/s.id/s.digest,dest=dir/mods::fileName(*b);
@@ -120,7 +125,9 @@ struct Console {
         check(!a.empty(),"Choose a command");
         const auto& cmd=a.front();
         if(cmd=="features"||cmd=="plan"||cmd=="start"||cmd=="status"||cmd=="rollback"||
-           cmd=="check-update"||cmd=="update"||cmd=="login-start")return execute(a);
+           cmd=="check-update"||cmd=="update"||cmd=="login-start"||cmd=="release-check"||cmd=="release-download")return execute(a);
+        if(cmd=="sync")return sync();
+        if(cmd=="release-info")return releaseInfo();
         if(cmd=="apply"){
             Lease features(home,"features"),packages(home,"packages"),networks(home,"networks");
             return execute(a);
@@ -148,13 +155,13 @@ struct Console {
             return {{"requested",pr.requested},{"installed",pr.installed},{"disabled",pr.disabled},{"revision",pr.revision}};
         }
         if(cmd=="plan"||cmd=="apply"){
-            auto pr=store.load();auto set=components();
+            auto pr=store.load();auto from=moduleSource(home);auto set=components(from);
             features::Change c;
             for(size_t i=cmd=="plan"?1:2;i<a.size();++i)c.add.insert(p.id(i));
             for(auto& name:pr.requested)if(!c.add.count(name))c.remove.insert(name);
             auto plan=features::plan(pr,set,c);
             if(cmd=="apply"){
-                Builtins ops(home);features::apply(plan,p.arg(1),c,store,set,{},ops);
+                Builtins ops(home,from);features::apply(plan,p.arg(1),c,store,set,{},ops);
                 return execute({"features"});
             }
             json steps=json::array();
@@ -162,10 +169,87 @@ struct Console {
             return {{"steps",steps},{"required",plan.required},{"permissions",plan.permissionsAdded},{"blockers",plan.blockers},{"approval",plan.digest}};
         }
         if(cmd=="login-start")return login(a);
+        if(cmd=="release-check"||cmd=="release-download")return channel(a);
         if(cmd=="start"||cmd=="rollback"||cmd=="status")return offline(a);
         check(cmd=="check-update"||cmd=="update","Unknown command "+cmd);
         Opened src(p.arg(1),p.file(2),home/"trust");
         return maintain(a,src.root,*src.repo,src.session,src.reader,src.targets);
+    }
+    // Brings installed modules in line with the active release set, keeping the user's selection. Quiet when
+    // nothing changed or the set cannot serve the selection.
+    json sync(){
+        auto pr=store.load();
+        if(pr.requested.empty())return json::array();
+        Args plan{"plan"};plan.insert(plan.end(),pr.requested.begin(),pr.requested.end());
+        auto p=execute(plan);
+        if(!p["blockers"].empty()||p["steps"].empty())return json::array();
+        Args apply{"apply",p["approval"].get<std::string>()};apply.insert(apply.end(),pr.requested.begin(),pr.requested.end());
+        run(apply);
+        return p["steps"];
+    }
+    json releaseInfo(){
+        auto s=activeSet(home);
+        auto src=updateSource();
+        return {{"version",s?json(s->version):json(nullptr)},{"folder",s?json(utf8(s->dir)):json(nullptr)},
+                {"downloaded",s&&s->downloaded},{"platform",platformPath()},{"channel",src?json(src->location):json(nullptr)}};
+    }
+    // The update channel: a signed repository whose <os>/<cpu>/release.json names the newest set, and whose
+    // <os>/<cpu>/<version>/<file> targets are the files. Every byte is checked against the signed metadata.
+    json channel(const Args& a){
+        auto src=updateSource();
+        check(src.has_value(),"This Crane build has no update channel.");
+        std::unique_ptr<Opened> opened;
+        try{opened=std::make_unique<Opened>(src->location,src->anchor,home/"trust");}
+        catch(const tuf::Error& e){
+            if(std::string(e.what()).find("timestamp.json does not exist")!=std::string::npos)
+                throw std::runtime_error("No updates have been published to "+src->location+" yet.");
+            throw;
+        }
+        auto& o=*opened;
+        auto base=platformPath();
+        auto pointer=o.repo->lookup(o.session,base+"/release.json");
+        check(pointer.found,"No Crane release has been published for "+base+" yet.");
+        check(pointer.descriptor.length<=256*1024,"The published release.json is too large");
+        auto text=o.targets.readRange(base+"/release.json",0,(uint64_t)pointer.descriptor.length);
+        tuf::Repository::verifyBytes(pointer.descriptor,text);
+        auto offered=parseSet(text,{});
+        auto current=activeSet(home);
+        bool newer=!current||release::compareVersions(offered.version,current->version)>0;
+        json out={{"current",current?json(current->version):json(nullptr)},{"available",offered.version},{"update",newer},{"platform",base}};
+        if(a[0]=="release-check")return out;
+        if(!newer){out["status"]="up to date";return out;}
+        auto dest=downloadRoot(home)/fs::u8path(offered.version);
+        uint64_t fetched=0;
+        if(!fs::exists(dest/"complete")){
+            fs::create_directories(dest);
+            release::Stager stager(*o.repo,o.targets,home/"staging"/"releases");
+            for(auto& [name,f]:offered.files){
+                auto target=base+"/"+offered.version+"/"+name;
+                auto d=o.repo->lookup(o.session,target);
+                check(d.found,"The channel does not sign "+target);
+                check(d.descriptor.sha256==f.sha256,"release.json and the signed metadata disagree about "+name);
+                auto staged=stager.stage(d.descriptor);
+                fetched+=staged.fetchedBytes;
+                auto file=dest/fs::u8path(name),tmp=file;tmp+=".partial";
+                fs::copy_file(staged.file,tmp,fs::copy_options::overwrite_existing);
+                o.repo->verify(d.descriptor,tmp);
+                fs::rename(tmp,file);
+#ifndef _WIN32
+                fs::permissions(file,fs::perms::owner_exec,fs::perm_options::add);
+#endif
+                stager.discard(d.descriptor);
+            }
+            {std::ofstream(dest/"release.json",std::ios::binary)<<text;}
+            {std::ofstream(dest/"complete")<<"1";}
+        }
+        // Keep the two newest downloads: the one Crane may still be running from, and the new one.
+        std::vector<ReleaseSet> downloads;
+        for(auto& s:releaseSets(home))if(s.downloaded)downloads.push_back(s);
+        std::sort(downloads.begin(),downloads.end(),[](auto& x,auto& y){return release::compareVersions(x.version,y.version)>0;});
+        for(size_t i=2;i<downloads.size();++i){std::error_code ec;fs::remove_all(downloads[i].dir,ec);}
+        out["downloaded"]=fetched;out["status"]="downloaded";
+        out["modules"]=sync();
+        return out;
     }
 };
 }

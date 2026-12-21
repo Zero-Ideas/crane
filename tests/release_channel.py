@@ -1,0 +1,130 @@
+"""The update channel end to end, on a local signed repository instead of GitHub.
+
+CranePublish creates keys (outside the project), signs a releases folder and exports GitHub asset names; the launcher
+checks the channel, downloads the newer set, verifies every file, installs modules from it and starts Crane from it.
+A changed file in the repository is refused. A launcher with its own releases folder works with no channel at all.
+"""
+import hashlib, json, os, platform, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+launcher, publish = (Path(p).resolve() for p in sys.argv[1:3])
+exe = ".exe" if os.name == "nt" else ""
+suffix = ".dll" if os.name == "nt" else (".dylib" if sys.platform == "darwin" else ".so")
+host_os = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+host_cpu = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine().lower()]
+plat = f"{host_os}/{host_cpu}"
+built = launcher.parent / "releases" / host_os / host_cpu
+
+
+def tool(*args, fail=False):
+    p = subprocess.run([publish, *map(str, args)], capture_output=True, text=True, timeout=120)
+    assert (p.returncode != 0) == fail, (args, p.returncode, p.stdout, p.stderr)
+    return p if fail else json.loads(p.stdout)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    project, keys, repo = tmp / "project", tmp / "keys", tmp / "repository"
+    # A releases folder holding the built set as version 9.0.0.
+    staged = project / "releases" / host_os / host_cpu
+    shutil.copytree(built, staged)
+    manifest = json.loads((staged / "release.json").read_text())
+    manifest["version"] = "9.0.0"
+    (staged / "release.json").write_text(json.dumps(manifest, indent=2))
+
+    # Keys inside the project are refused; outside they are created with the repository and the trusted root.
+    r = tool("init", "--keys", project / "keys", "--repo", repo, "--project", project, "--source", "github:o/r/updates", fail=True)
+    assert "outside" in r.stderr, r.stderr
+    init = tool("init", "--keys", keys, "--repo", repo, "--project", project, "--source", "github:o/r/updates")
+    root = project / "releases" / "root.json"
+    assert root.exists() and (project / "releases" / "source.txt").read_text().strip() == "github:o/r/updates"
+    assert sorted(p.name for p in keys.iterdir()) == ["publisher.key", "root.key", "snapshot.key", "targets.key", "timestamp.key"]
+    signed = tool("sign", "--keys", keys, "--repo", repo, "--releases", project / "releases")
+    assert signed["signed"][0]["platform"] == plat and signed["signed"][0]["version"] == "9.0.0", signed
+    assert (repo / "targets" / host_os / host_cpu / "9.0.0" / ("Crane" + exe)).exists()
+
+    # The timestamp can be re-signed alone, and its version never goes down.
+    before = json.loads((repo / "metadata" / "timestamp.json").read_text())["signed"]["version"]
+    after = tool("refresh", "--repo", repo, "--key", keys / "timestamp.key", "--days", "14")["timestamp"]
+    assert after > before, (before, after)
+
+    # Export: GitHub asset names, no key material, every file the client asks for.
+    exported = tool("export", "--repo", repo, "--out", tmp / "assets")
+    names = set(exported["files"].values())
+    assert "metadata/timestamp.json" in names and "metadata/1.root.json" in names, names
+    assert f"targets/{plat}/release.json" in names and f"targets/{plat}/9.0.0/Crane{exe}" in names, names
+    for asset, name in exported["files"].items():
+        assert asset == "crane-" + hashlib.sha256(name.encode()).hexdigest() + (".json" if name.startswith("metadata/") else ".bin")
+        assert (tmp / "assets" / asset).read_bytes() == (repo / name).read_bytes()
+    assert not any(n.endswith(".key") for n in names)
+
+    # A launcher with no releases folder of its own, pointed at the channel.
+    app, profile = tmp / "app", tmp / "profile"
+    app.mkdir()
+    shutil.copy2(launcher, app / launcher.name)
+    env = dict(os.environ, CRANE_UPDATE_SOURCE=str(repo), CRANE_UPDATE_ANCHOR=str(root))
+
+    def run(*args, fail=False, prof=profile, environment=env):
+        p = subprocess.run([app / launcher.name, "--profile", prof, *map(str, args)], capture_output=True, text=True,
+                           timeout=120, env=environment, cwd=tmp)
+        assert (p.returncode != 0) == fail, (args, p.returncode, p.stdout, p.stderr)
+        return p if fail else json.loads(p.stdout)
+
+    info = run("release-info")
+    assert info["version"] is None and info["channel"] == str(repo), info
+    check = run("release-check")
+    assert check["update"] and check["available"] == "9.0.0" and check["current"] is None, check
+
+    # Choose a module first, so the download also moves it onto the new set.
+    plan = run("plan", "networks")
+    assert plan["blockers"], plan                      # nothing to install from yet
+    got = run("release-download")
+    assert got["status"] == "downloaded" and got["downloaded"] > 0, got
+    cache = profile / "releases" / host_os / host_cpu / "9.0.0"
+    assert (cache / "complete").exists()
+    for name, meta in manifest["files"].items():
+        assert hashlib.sha256((cache / name).read_bytes()).hexdigest() == meta["sha256"], name
+    info = run("release-info")
+    assert info["version"] == "9.0.0" and info["downloaded"], info
+    assert not run("release-check")["update"]
+
+    plan = run("plan", "networks")
+    assert not plan["blockers"], plan
+    run("apply", plan["approval"], "networks")
+    module = f"crane_module_networks{suffix}"
+    digest = manifest["files"][module]["sha256"]
+    assert (profile / "modules" / "networks" / digest / module).read_bytes() == (cache / module).read_bytes()
+
+    # The scheduled workflow's timestamp signer (tools/channel.py) makes files the launcher accepts. It needs the
+    # cryptography package; without it this step is skipped and says so.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    try:
+        import cryptography  # noqa: F401
+        import channel
+        ts = repo / "metadata" / "timestamp.json"
+        ts.write_text(channel.resign_timestamp(ts.read_text(), (keys / "timestamp.key").read_text(), 14), encoding="utf-8")
+        assert not run("release-check")["update"]
+        print("timestamp re-signed by tools/channel.py was accepted")
+    except ImportError:
+        print("SKIPPED: the cryptography package is not installed, so tools/channel.py refresh was not checked")
+
+    # A file changed in the channel after signing is refused and nothing is marked complete.
+    target = repo / "targets" / host_os / host_cpu / "9.0.0" / module
+    data = bytearray(target.read_bytes())
+    data[len(data) // 2] ^= 0xFF                       # same length, one byte changed
+    target.write_bytes(bytes(data))
+    bad = tmp / "profile-bad"
+    r = run("release-download", fail=True, prof=bad)
+    assert not (bad / "releases" / host_os / host_cpu / "9.0.0" / "complete").exists(), r.stderr
+
+    # Offline: a launcher beside its own releases folder installs from it with the channel switched off.
+    shutil.copytree(built, app / "releases" / host_os / host_cpu)
+    offline = dict(os.environ, CRANE_UPDATE_SOURCE="off")
+    local = tmp / "profile-local"
+    info = run("release-info", prof=local, environment=offline)
+    assert info["folder"] == str(app / "releases" / host_os / host_cpu) and not info["downloaded"], info
+    plan = run("plan", "packages", prof=local, environment=offline)
+    assert not plan["blockers"], plan
+    run("apply", plan["approval"], "packages", prof=local, environment=offline)
+    run("release-check", fail=True, prof=local, environment=offline)   # no channel in this mode
+    print("signed channel: init, sign, refresh, export, check, download, verify, install, tamper refused, offline OK")

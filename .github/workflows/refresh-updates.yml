@@ -1,0 +1,32 @@
+name: Refresh update channel
+# Re-signs only the timestamp of the "updates" release once a day, so launchers keep accepting the channel between
+# releases. It holds only the timestamp key (secret TIMESTAMP_KEY): that key cannot add or change any file, it can
+# only say the current file list is still current. The other keys stay on the publisher's computer.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Re-sign the timestamp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIMESTAMP_KEY: ${{ secrets.TIMESTAMP_KEY }}
+        run: |
+          if [ -z "$TIMESTAMP_KEY" ]; then
+            echo "::notice::No TIMESTAMP_KEY secret: nothing to refresh. Re-sign locally with CranePublish refresh."
+            exit 0
+          fi
+          if ! gh release view updates -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::No updates release yet: publish one with tools/channel.py upload first."
+            exit 0
+          fi
+          python3 -m pip install --quiet cryptography
+          python3 tools/channel.py refresh --repo "$GITHUB_REPOSITORY" --days 14

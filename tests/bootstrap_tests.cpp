@@ -257,8 +257,8 @@ static void loginRegistration() {
     CHECK(r.code == 0 && json::parse(r.out)["registered"] == true);
     CHECK(slurp(registered(home)) == slurp(bootstrap));                // exact bytes, digest-checked on the way in
     auto value = data();
-    CHECK(value.substr(0, 2) == L"\"" && value.find(L"\" --login") != std::wstring::npos);
-    CHECK(value.find(std::wstring(registered(home).string().begin(), registered(home).string().end())) != std::wstring::npos);
+    CHECK(value.substr(0, 1) == L"\"" &&value.find(L"\" --login") != std::wstring::npos);
+    CHECK(value.find(registered(home).wstring()) != std::wstring::npos);
     CHECK(value.find(L"--root") != std::wstring::npos);                // a custom profile root is passed through
     r = run(launcherExe, args("status"));
     CHECK(r.code == 0 && json::parse(r.out)["path"] == narrow(registered(home)));

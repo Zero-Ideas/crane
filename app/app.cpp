@@ -26,6 +26,9 @@ namespace {
 chrome::Frame frame;
 SDL_Window* window=nullptr;
 fs::path managedProfile,managedLauncher;
+bool restartRequested=false;               // the launcher applied a module change: start again after a clean exit
+bool uninstallRequested=false;             // the launcher is removing Crane: close so its helper can finish
+std::vector<std::string> launchArgs;       // this process's own command line, to restart with
 bool &exiting=frame.closeRequested,&fullscreen=frame.fullscreen,&customFrame=frame.custom;
 int &dragLeft=frame.dragLeft,&dragRight=frame.dragRight,&barHeight=frame.barHeight;
 void toggleFullscreen(){frame.toggleFullscreen();}
@@ -99,6 +102,15 @@ struct Desktop {
         if(SDL_GetTicks()<nextScan)return;
         nextScan=SDL_GetTicks()+2000;
         features.rescan();
+    }
+    // Checked every frame, not only while a menu is open: when the Features launcher closes, rescan at once, and
+    // restart if it applied a module change.
+    void watchLauncher(){
+        int code=0;
+        if(!featureWindow||!SDL_WaitProcess(featureWindow.get(),false,&code))return;
+        featureWindow.reset();nextScan=0;
+        if(code==chrome::RestartCrane){restartRequested=true;exiting=true;}
+        if(code==chrome::UninstallCrane){uninstallRequested=true;exiting=true;}
     }
     void drawModules(){
         for(auto& m:features.loaded)m->api().draw();
@@ -264,7 +276,6 @@ struct Desktop {
         }
         if(ui::BeginMenu("Settings")){
             if(ui::MenuItem("Preferences..."))settings=true;
-            if(featureWindow&&SDL_WaitProcess(featureWindow.get(),false,nullptr)){featureWindow.reset();nextScan=0;}
             if(ui::MenuItem("Features...",nullptr,false,!featureWindow)){   // the launcher installs modules; Crane attaches them
                 auto base=SDL_GetBasePath();
                 fs::path launch=base?crane::path(base):fs::path{};
@@ -280,8 +291,9 @@ struct Desktop {
 #endif
                 if(!managedLauncher.empty())launch=managedLauncher;
                 auto u=utf8(launch),profile=utf8(managedProfile);
-                const char* args[]={u.c_str(),"--features",nullptr,nullptr,nullptr};
-                if(!profile.empty()){args[1]="--profile";args[2]=profile.c_str();args[3]="--features";}
+                // --from-crane tells the launcher that Crane is already running, so Apply asks Crane to restart.
+                const char* args[]={u.c_str(),"--features","--from-crane",nullptr,nullptr,nullptr};
+                if(!profile.empty()){args[1]="--profile";args[2]=profile.c_str();args[3]="--features";args[4]="--from-crane";}
                 if(launch.is_absolute())featureWindow.reset(SDL_CreateProcess(args,false));
                 if(!featureWindow)uiError="Install CraneLauncher from the desktop archive alongside Crane to manage features.";
             }
@@ -332,7 +344,7 @@ struct Desktop {
         ui::InputText("##name",name,sizeof name);
         ui::EndDisabled();
         if(ui::GetContentRegionAvail().x>34*f)ui::SameLine();
-        ui::TextDisabled(*broker?"Broker":*ice?"Internet and local network":"Local network only (no STUN server)");
+        ui::TextDisabled(*broker?"Your own broker":*ice?"Internet and local network, no server needed":"Local network only (no STUN server)");
         float x=ui::GetWindowContentRegionMax().x-ui::CalcTextSize("Always on top").x-
                 ui::GetFrameHeight()-ui::GetStyle().ItemInnerSpacing.x;
         if(ui::GetItemRectMax().x+10<x)ui::SameLine(x);
@@ -610,7 +622,12 @@ struct Desktop {
             ui::TextDisabled("Changes apply to the next tunnel.");
             ui::InputText("Display name",name,sizeof name);
             ui::InputTextWithHint("Bind IPv4","Automatic (same-network listener)",ip,sizeof ip);
-            ui::InputTextWithHint("Broker","Optional wss://your-server. Empty: invite and reply codes",broker,sizeof broker);
+            // No server is needed: invite and reply codes connect people directly. A self-hosted broker is optional.
+            if(ui::CollapsingHeader(*broker?"Advanced: broker (in use)":"Advanced: broker (not needed)")){
+                ui::InputTextWithHint("Broker","Leave empty. Optional wss://your-own-server",broker,sizeof broker);
+                ui::TextDisabled("Crane needs no server. Leave this empty unless you run your own CraneBroker.");
+                if(*broker&&ui::SmallButton("Stop using the broker"))broker[0]='\0';
+            }
             // TURN URIs can carry a password, so hide the field only when it holds one.
             bool secret=strchr(ice,'@')!=nullptr;
             ui::InputTextWithHint("ICE server","Empty: same network only",ice,sizeof ice,secret?ImGuiInputTextFlags_Password:0);
@@ -689,10 +706,17 @@ void run(bool smoke){
                 if(e.type==SDL_EVENT_DROP_FILE&&e.drop.data)enqueuePath(path(e.drop.data));
                 if(e.type==SDL_EVENT_WINDOW_FOCUS_GAINED)app.nextScan=0;   // back from the launcher: look for changes now
             }
+            app.watchLauncher();
             app.scanModules();
             auto v=app.worker.get();
             if(exiting&&!app.choosing){
-                if(!(v.in||v.out)||confirm("Exit Crane? Resumable transfers will pause."))break;
+                if(restartRequested){
+                    if(!(v.in||v.out)||confirm("Restart Crane to load the new modules? Resumable transfers will pause."))break;
+                    restartRequested=false;   // declined: the modules still attach while Crane keeps running
+                }else if(uninstallRequested){
+                    if(!(v.in||v.out)||confirm("Close Crane so it can be uninstalled? Transfers in progress will stop."))break;
+                    uninstallRequested=false;   // the uninstall helper gives up after a while and says so
+                }else if(!(v.in||v.out)||confirm("Exit Crane? Resumable transfers will pause."))break;
                 exiting=false;
             }
             if(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED){
@@ -736,7 +760,25 @@ int main(int argc,char** argv){
         }else if(argc==5&&std::string_view(argv[1])=="--managed-launcher"&&std::string_view(argv[3])=="--profile"){
             managedLauncher=crane::path(argv[2]);managedProfile=fs::absolute(crane::path(argv[4]));
         }
+        for(int i=0;i<argc;++i)launchArgs.push_back(argv[i]);
         rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();run(smoke);
+        if(restartRequested){   // after the engine and its profile endpoint have shut down
+            std::vector<const char*> args;
+            for(auto& a:launchArgs)args.push_back(a.c_str());
+            std::string self;   // the absolute path of this executable: never resolved through PATH
+#ifdef _WIN32
+            std::wstring buf(32768,L'\0');
+            buf.resize(GetModuleFileNameW(nullptr,buf.data(),(DWORD)buf.size()));
+            self=utf8(fs::path(buf));
+#else
+            self=launchArgs[0];
+            if(auto base=SDL_GetBasePath();base&&!crane::path(self).is_absolute())self=utf8(crane::path(base)/crane::path(self).filename());
+#endif
+            args[0]=self.c_str();
+            args.push_back(nullptr);
+            if(auto* p=SDL_CreateProcess(args.data(),false))SDL_DestroyProcess(p);
+            else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Crane","Could not restart Crane. Open it again to use the new modules.",nullptr);
+        }
     }catch(const std::exception& e){
         if(smoke)fprintf(stderr,"%s\n",e.what());
         else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Crane",e.what(),nullptr);

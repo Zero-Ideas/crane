@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 #include <cstring>
+#include <cstdlib>
 #include "crane.hpp"
 #include "json.hpp"
 #include <mutex>
@@ -74,10 +75,17 @@ std::string alnum(size_t n) {
     std::string s(n,0); for(auto& c:s) c=set[randombytes_uniform(sizeof set-1)];
     return s;
 }
+// CRANE_LOOPBACK_ONLY=1 keeps every socket on 127.0.0.1. The test suite sets it: Windows asks the user about
+// firewall access for each program that listens on a real network interface, and tests must not raise such prompts.
+bool loopbackOnly() {
+    static const bool on=[]{auto v=std::getenv("CRANE_LOOPBACK_ONLY");return v&&std::string(v)=="1";}();
+    return on;
+}
 // A UDP port the system considers free. Asking the system avoids ranges Windows reserves for other services.
+// The probe binds loopback only, so it never raises a firewall prompt itself.
 uint16_t freeUdpPort() {
     auto s=socket(AF_INET,SOCK_DGRAM,0);
-    sockaddr_in a{}; a.sin_family=AF_INET; socklen_t n=sizeof a;
+    sockaddr_in a{}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl(INADDR_LOOPBACK); socklen_t n=sizeof a;
     uint16_t port=0;
     if(bind(s,(sockaddr*)&a,sizeof a)==0 && getsockname(s,(sockaddr*)&a,&n)==0) port=ntohs(a.sin_port);
 #ifdef _WIN32
@@ -387,6 +395,7 @@ struct Tunnel::Impl {
     void createPeer(rtcConfiguration c){
         const char* ice=cfg.ice.c_str();
         if(!cfg.ice.empty()){c.iceServers=&ice;c.iceServersCount=1;}
+        if(loopbackOnly()) c.bindAddress="127.0.0.1";
         pc=rtcCreatePeerConnection(&c);
         require(pc>=0,"Cannot create WebRTC connection");
         rtcSetGatheringStateChangeCallback(pc,gathering);
@@ -415,7 +424,7 @@ struct Tunnel::Impl {
         deriveKeys(secret.data());
         // Best effort: a local listener lets a joiner on the same network deliver its reply by itself.
         try{
-            auto ip=cfg.address.empty()?localIP():cfg.address;
+            auto ip=!cfg.address.empty()?cfg.address:loopbackOnly()?std::string("127.0.0.1"):localIP();
             listener=std::make_unique<Listener>(0,ip.c_str());
             require(inet_pton(AF_INET,ip.c_str(),ep.data())==1,"Invalid host address");
             int p=listener->port(); ep[4]=(unsigned char)(p>>8); ep[5]=(unsigned char)p;

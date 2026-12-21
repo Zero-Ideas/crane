@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Crane VERSION 0.1 LANGUAGES C CXX)
+project(Crane VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -117,26 +117,60 @@ if(MSVC)
 endif()
 target_include_directories(Crane PRIVATE modules)
 target_link_libraries(Crane PRIVATE crane_engine imgui)
-add_executable(CraneLauncher launcher/main.cpp)
-target_include_directories(CraneLauncher PRIVATE app modules)
+# The release folder layout: releases/<os>/<cpu>/ holds every file of one Crane build for that platform, with a
+# release.json listing the version and each file's SHA-256. The launcher picks the folder that matches the computer.
+if(WIN32)
+  set(CRANE_OS windows)
+elseif(APPLE)
+  set(CRANE_OS macos)
+else()
+  set(CRANE_OS linux)
+endif()
+if(CMAKE_VS_PLATFORM_NAME)
+  string(TOLOWER "${CMAKE_VS_PLATFORM_NAME}" crane_cpu)
+else()
+  string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" crane_cpu)
+endif()
+if(crane_cpu MATCHES "^(x64|amd64|x86_64)$")
+  set(CRANE_ARCH x64)
+elseif(crane_cpu MATCHES "^(arm64|aarch64)$")
+  set(CRANE_ARCH arm64)
+else()
+  message(FATAL_ERROR "Unsupported CPU for a Crane release: ${crane_cpu}")
+endif()
+# The update source built into the launcher: releases/source.txt names it and releases/root.json is the signed root
+# it trusts (public data, made by tools/publish.cpp init). Without root.json the build has no online updates.
+set(CRANE_UPDATE_SOURCE "")
+set(CRANE_UPDATE_ROOT "")
+foreach(f releases/source.txt releases/root.json)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/${f})
+endforeach()
+if(EXISTS ${CMAKE_SOURCE_DIR}/releases/root.json)
+  file(READ ${CMAKE_SOURCE_DIR}/releases/root.json CRANE_UPDATE_ROOT)
+  string(STRIP "${CRANE_UPDATE_ROOT}" CRANE_UPDATE_ROOT)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/releases/source.txt)
+    file(READ ${CMAKE_SOURCE_DIR}/releases/source.txt CRANE_UPDATE_SOURCE)
+    string(STRIP "${CRANE_UPDATE_SOURCE}" CRANE_UPDATE_SOURCE)
+  endif()
+endif()
+configure_file(launcher/trust.hpp.in ${CMAKE_BINARY_DIR}/generated/crane_trust.hpp @ONLY)
+add_executable(CraneLauncher WIN32 launcher/main.cpp)   # a window, not a console; commands attach to the caller's console
+target_include_directories(CraneLauncher PRIVATE app modules ${CMAKE_BINARY_DIR}/generated)
+target_compile_definitions(CraneLauncher PRIVATE CRANE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(CraneLauncher PRIVATE crane_features crane_update crane_authoring crane_https crane_engine imgui)
 if(WIN32)
   target_link_libraries(CraneLauncher PRIVATE shell32 ole32)
 endif()
 # Feature modules (modules/module.h): shared libraries the launcher installs and the desktop attaches to. Each one
 # has its own static C runtime and its own copy of the Dear ImGui core (never the SDL backends), built from the
-# same sources as the desktop so the version and layout checks pass. They are copied into a "modules" folder
-# beside CraneLauncher, which is where the launcher looks for its bundled release set.
+# same sources as the desktop so the version and layout checks pass. The crane_release_set target below copies them,
+# with Crane and its tools, into releases/<os>/<cpu>/ beside CraneLauncher and in the project folder.
 set(IMGUI_CORE ${I}/imgui.cpp ${I}/imgui_draw.cpp ${I}/imgui_widgets.cpp ${I}/imgui_tables.cpp)
 set(CRANE_MODULES crane_module_packages crane_module_studio crane_module_networks)
 foreach(module packages studio networks)
   add_library(crane_module_${module} SHARED modules/${module}.cpp ${IMGUI_CORE})
   target_include_directories(crane_module_${module} PRIVATE modules launcher ${I})
   set_target_properties(crane_module_${module} PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
-  add_custom_command(TARGET crane_module_${module} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:CraneLauncher>/modules
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:crane_module_${module}> $<TARGET_FILE_DIR:CraneLauncher>/modules/)
-  add_dependencies(CraneLauncher crane_module_${module})
 endforeach()
 target_link_libraries(crane_module_packages PRIVATE crane_studio crane_https)
 target_link_libraries(crane_module_studio PRIVATE crane_studio crane_https crane_engine)
@@ -147,6 +181,22 @@ target_include_directories(crane_module_check PRIVATE modules ${I} ${D})
 target_link_libraries(crane_module_check PRIVATE unofficial-sodium::sodium)
 add_executable(CraneBroker broker/broker.cpp)
 target_link_libraries(CraneBroker PRIVATE crane_core)
+# Signs the releases folder for the update channel. Keys stay outside the project (docs/distribution/publishing.md).
+add_executable(CranePublish tools/publish.cpp)
+target_link_libraries(CranePublish PRIVATE crane_authoring crane_https)
+# Fills releases/<os>/<cpu>/ after every build: beside CraneLauncher (what the build's launcher uses) and in the
+# project's releases folder (what gets signed and published).
+set(CRANE_SET_FILES $<TARGET_FILE:Crane> $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:cranectl> $<TARGET_FILE:CraneBootstrap>)
+foreach(module ${CRANE_MODULES})
+  list(APPEND CRANE_SET_FILES $<TARGET_FILE:${module}>)
+endforeach()
+string(JOIN "|" crane_set_files ${CRANE_SET_FILES})
+set(CRANE_SET_DIRS "$<TARGET_FILE_DIR:CraneLauncher>/releases/${CRANE_OS}/${CRANE_ARCH}|${CMAKE_SOURCE_DIR}/releases/${CRANE_OS}/${CRANE_ARCH}")
+add_custom_target(crane_release_set ALL
+  COMMAND ${CMAKE_COMMAND} "-DFILES=${crane_set_files}" "-DDESTS=${CRANE_SET_DIRS}" -DVERSION=${PROJECT_VERSION}
+    -DOS=${CRANE_OS} -DARCH=${CRANE_ARCH} -P ${CMAKE_SOURCE_DIR}/cmake/stage_release.cmake
+  DEPENDS Crane CraneLauncher cranectl CraneBootstrap ${CRANE_MODULES}
+  COMMENT "Staging releases/${CRANE_OS}/${CRANE_ARCH}" VERBATIM)
 add_executable(crane_tests tests/tests.cpp)
 target_link_libraries(crane_tests PRIVATE crane_core)
 add_executable(crane_journal_tests tests/journal_tests.cpp)
@@ -222,12 +272,29 @@ set_tests_properties(desktop_startup PROPERTIES TIMEOUT 20 ENVIRONMENT "SDL_VIDE
 add_test(NAME launcher_startup COMMAND CraneLauncher --profile ${CMAKE_BINARY_DIR}/launcher-test --smoke-test)
 add_test(NAME launcher_workflow COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher_cli.py $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:cranectl>)
 set_tests_properties(launcher_startup launcher_workflow PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
+add_executable(crane_argv_probe tests/argv_probe.cpp)
+add_test(NAME launcher_start_and_uninstall COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher_flow.py
+  $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:crane_argv_probe>)
+set_tests_properties(launcher_start_and_uninstall PROPERTIES TIMEOUT 180)
 add_test(NAME launcher_window COMMAND CraneLauncher --smoke-test)
 set_tests_properties(launcher_window PROPERTIES TIMEOUT 20)
+add_test(NAME release_channel COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/release_channel.py
+  $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:CranePublish>)
+set_tests_properties(release_channel PROPERTIES TIMEOUT 240)
 add_test(NAME module_attach COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/modules_cli.py $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:crane_module_check>)
 set_tests_properties(module_attach PROPERTIES TIMEOUT 120)
 install(TARGETS Crane BUNDLE DESTINATION . COMPONENT Desktop RUNTIME DESTINATION . COMPONENT Desktop)
 install(TARGETS cranectl RUNTIME DESTINATION . COMPONENT CLI)
 install(TARGETS CraneLauncher RUNTIME DESTINATION . COMPONENT Launcher)
-install(TARGETS ${CRANE_MODULES} RUNTIME DESTINATION modules COMPONENT Launcher LIBRARY DESTINATION modules COMPONENT Launcher)
+install(DIRECTORY $<TARGET_FILE_DIR:CraneLauncher>/releases/ DESTINATION releases COMPONENT Launcher)
 install(TARGETS CraneBootstrap RUNTIME DESTINATION . COMPONENT Launcher)
+
+# Tests stay on 127.0.0.1 (net/net.cpp loopbackOnly): Windows asks about firewall access for every program that
+# listens on a real network interface, and a test run must not raise those prompts. The STUN test is the exception:
+# it has to reach the internet.
+get_property(crane_tests DIRECTORY PROPERTY TESTS)
+foreach(t ${crane_tests})
+  if(NOT t STREQUAL "tunnel_internet_stun")
+    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT CRANE_LOOPBACK_ONLY=1 CRANE_UPDATE_SOURCE=off)
+  endif()
+endforeach()

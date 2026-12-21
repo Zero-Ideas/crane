@@ -10,3 +10,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+
+# Built release sets (releases/<os>/<cpu>/). The trusted root and channel name are committed.
+/releases/*/
+*.key
