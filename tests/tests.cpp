@@ -252,7 +252,7 @@ static void shortCodes(const fs::path& base){
         require(Clock::now()<deadline,"used and unknown codes were not refused");
         std::this_thread::sleep_for(5ms);
     }
-    require(c.view.error.find("No invitation was found")!=std::string::npos,("second joiner: "+c.view.error).c_str());
+    require(c.view.error.find("already used")!=std::string::npos,("second joiner: "+c.view.error).c_str());
     require(d.view.error.find("No invitation was found")!=std::string::npos,("unknown code: "+d.view.error).c_str());
     std::cout<<"Short code connection OK ("<<code<<"), used and unknown codes refused"<<std::endl;
 }

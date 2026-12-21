@@ -39,9 +39,19 @@ def check(base):
     assert call("PUT", f"{mail}/other", b"x")[0] == 404
     assert call("PUT", f"{base}/v1/not-a-box/offer", b"x")[0] == 404
     assert call("PUT", f"{base}/v1/{os.urandom(32).hex()}/offer", b"x" * (16 * 1024 + 1))[0] == 413
-    # Deleting forgets everything.
+    # Closing deletes the messages and turns everyone after away at once, including a reader already waiting.
+    other = f"{base}/v1/{os.urandom(32).hex()}"
+    assert call("PUT", f"{other}/offer", b"o")[0] == 201
+    waiting = {}
+    waiter = threading.Thread(target=lambda: waiting.update(r=call("GET", f"{other}/answer?wait=20")))
+    waiter.start()
+    time.sleep(1.5)
+    assert call("DELETE", other)[0] == 204
+    waiter.join()
+    assert waiting["r"][0] == 410, waiting
     assert call("DELETE", mail)[0] == 204
-    assert call("GET", f"{mail}/offer")[0] == 404
+    assert call("GET", f"{mail}/offer")[0] == 410
+    assert call("PUT", f"{mail}/answer", b"late")[0] == 410
     print(f"meeting point at {base}: write-once slots, waiting reads, limits and delete OK")
 
 

@@ -1,7 +1,7 @@
 """A local stand-in for Crane's meeting point (rendezvous/src/index.js) with the same rules, for tests.
 
 PUT /v1/<box>/<slot> stores once (409 after), GET ?wait=N waits up to N seconds (404 when absent),
-DELETE /v1/<box> forgets the mailbox. <box> is 64 hex characters, <slot> is offer or answer, 16 KiB at most.
+DELETE /v1/<box> closes the mailbox: later requests get 410. <box> is 64 hex characters, <slot> is offer or answer, 16 KiB at most.
 """
 import re
 import threading
@@ -53,6 +53,8 @@ def make_handler(store):
             body = self.rfile.read(length)
             with store.changed:
                 box = store.boxes.setdefault(r[0], {})
+                if box.get("closed"):
+                    return self.reply(410, b"This code was already used")
                 if r[1] in box:
                     return self.reply(409, b"Already written")
                 box[r[1]] = body
@@ -65,7 +67,10 @@ def make_handler(store):
                 return self.reply(404, b"Not found")
             wait = min(25, max(0, int((r[2].get("wait") or ["0"])[0] or 0)))
             with store.changed:
-                store.changed.wait_for(lambda: r[1] in store.boxes.get(r[0], {}), timeout=wait)
+                store.changed.wait_for(lambda: r[1] in store.boxes.get(r[0], {}) or "closed" in store.boxes.get(r[0], {}),
+                                       timeout=wait)
+                if store.boxes.get(r[0], {}).get("closed"):
+                    return self.reply(410, b"This code was already used")
                 found = store.boxes.get(r[0], {}).get(r[1])
             if found is None:
                 return self.reply(404, b"Not here yet")
@@ -76,7 +81,8 @@ def make_handler(store):
             if not r or r[1]:
                 return self.reply(404, b"Not found")
             with store.changed:
-                store.boxes.pop(r[0], None)
+                store.boxes[r[0]] = {"closed": True}
+                store.changed.notify_all()
             self.reply(204)
 
     return Handler

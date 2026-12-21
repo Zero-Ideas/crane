@@ -74,7 +74,7 @@ void Mailbox::put(const std::string& slot,std::string data){
             auto r=request("PUT",url,&data,20,s->cancel);
             std::lock_guard l(s->m);
             if(r.status==201){s->posted=true;return;}
-            if(r.status==409){s->conflict=true;s->failure="This code was already used.";return;}
+            if(r.status==409||r.status==410){s->conflict=true;s->failure="This code was already used.";return;}
             why=r.error.empty()?"the meeting point answered "+std::to_string(r.status):r.error;
             if(r.status>=400&&r.status<500)break;
         }
@@ -93,6 +93,7 @@ void Mailbox::watch(const std::string& slot,int seconds){
             auto r=request("GET",url+"?wait="+std::to_string(wait),nullptr,wait+15,s->cancel);
             if(r.status==200&&!r.body.empty()){std::lock_guard l(s->m);s->got=std::move(r.body);return;}
             if(r.status==404){lastError.clear();continue;}
+            if(r.status==410){std::lock_guard l(s->m);s->failure="This code was already used. Ask for a new one.";return;}
             lastError=r.error.empty()?"status "+std::to_string(r.status):r.error;
             for(int i=0;i<30&&!s->cancel;++i)std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }

@@ -5,7 +5,9 @@
 //
 //   PUT    /v1/<box>/<slot>          store a message (write once: a second PUT gets 409)
 //   GET    /v1/<box>/<slot>?wait=N   read it, waiting up to N (max 25) seconds for it to arrive; 404 if absent
-//   DELETE /v1/<box>                 forget the mailbox (Crane does this once the host has the answer)
+//   DELETE /v1/<box>                 close the mailbox (Crane does this once the host has the answer): its
+//                                    messages are deleted and every later request gets 410, so a second person
+//                                    with the same code is told at once that it was used
 //
 // <box> is 64 hex characters; <slot> is "offer" or "answer"; a message is at most 16 KiB. A mailbox is deleted
 // 24 hours after it was created. Each mailbox is a Durable Object, so both sides see the same state at once.
@@ -40,9 +42,13 @@ export class Mailbox {
     const slot = url.pathname.split("/").filter(Boolean)[2];
     if (request.method === "DELETE") {
       await this.state.storage.deleteAll();
-      await this.state.storage.deleteAlarm();
+      await this.state.storage.put("closed", true);
+      await this.state.storage.setAlarm(Date.now() + LIFETIME_MS);
+      for (const list of this.waiters.values()) for (const wake of list) wake();
+      this.waiters.clear();
       return text(204, "");
     }
+    if (await this.state.storage.get("closed")) return text(410, "This code was already used");
     if (request.method === "PUT") {
       const length = Number(request.headers.get("content-length") || "0");
       if (length > MAX_BYTES) return text(413, "Message too large");
@@ -65,6 +71,7 @@ export class Mailbox {
         list.push(() => { clearTimeout(timer); resolve(); });
         this.waiters.set(slot, list);
       });
+      if (await this.state.storage.get("closed")) return text(410, "This code was already used");
       found = await this.state.storage.get(slot);
     }
     if (found === undefined) return text(404, "Not here yet");
