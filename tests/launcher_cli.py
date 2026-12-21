@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(state["members"])==1 and state["announcements"][0]["markdown"]=="Welcome"
     run("network-post",net,"announcements","forged",user="bob",fail=True)
     def ctl(user,*args,stdin=None):
-        data=subprocess.check_output([payload,"--profile",base/user,"--json",*args],text=True,input=stdin,timeout=20)
+        data=subprocess.check_output([payload,"--profile",base/user,"--json","--no-ice",*args],text=True,input=stdin,timeout=20)   # loopback only: no public STUN lookup
         return json.loads(data)["result"]
     def wait_status(user,ready):
         deadline=time.monotonic()+20

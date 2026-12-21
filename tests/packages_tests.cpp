@@ -416,6 +416,135 @@ static void installs() {
     }
 }
 
+static void launchFrom(const PackageStore& s, const PackageId& which) {   // the entry really runs, after full verification
+    CHECK(std::system(("\"" + s.entryPath(which).string() + "\" --help > nul 2>&1").c_str()) == 0);
+}
+
+static void moveJournal() {
+    auto pkg = atlas();
+    {   // the destination drive disappears during the copy: DRIVE_OFFLINE, the source keeps working
+        auto from = freshRoot(), to = freshRoot();
+        PackageStore src(from);
+        auto v = build("7.0.0");                                        // a real executable: the entry is actually launched
+        src.install(id(), ver(pkg, "7.0.0"), v.payload);
+        src.install(id("stable"), ver(pkg, "7.0.0"), v.payload);
+        put(src.dataDir(id()) / "data.txt", "carried along");
+        PackageStore dst(to);
+        PackageStore::failpoint = [to](const char* x) {                 // pull the drive after the first app is staged
+            if (std::string(x) == "move-app-copied") { std::error_code ig; fs::remove_all(to, ig); throw Crash(); }
+        };
+        try { dst.moveFrom(from); CHECK(false); } catch (const MoveError& e) { CHECK(e.code == MoveError::DriveOffline); }
+        PackageStore::failpoint = nullptr;
+        CHECK(!fs::exists(to / "studio/studio.atlas/beta/receipt.json"));   // nothing counts at the destination
+
+        PackageStore src2(from);                                        // opening the store reports the missing drive
+        CHECK(src2.moveIssues().size() == 1 && src2.moveIssues()[0].driveOffline);
+        CHECK(src2.receipt(id()) && src2.receipt(id("stable")));        // the source is untouched
+        src2.verify(id());
+        CHECK(slurp(src2.versionDir(id(), "7.0.0") / "Atlas.exe") == v.exeBytes);
+        launchFrom(src2, id());                                         // the application still launches from the source
+        CHECK(fs::exists(from / ".move.json"));                         // the journal waits until the drive is back
+        { PackageStore again(from); CHECK(again.moveIssues().size() == 1 && again.moveIssues()[0].driveOffline); CHECK(again.receipt(id())); }   // reconciliation repeats safely
+
+        PackageStore dst2(to);                                          // the drive comes back, empty
+        auto done = dst2.moveFrom(from);                                // the dead attempt is discarded, then the move completes
+        CHECK(done.moved == std::vector<std::string>({id().key(), id("stable").key()}));
+        CHECK(dst2.receipt(id()) && dst2.receipt(id("stable")));
+        dst2.verify(id());
+        CHECK(slurp(dst2.dataDir(id()) / "data.txt") == "carried along");
+        launchFrom(dst2, id());
+        { PackageStore src3(from); CHECK(src3.installed().empty() && src3.moveIssues().empty()); }   // exactly one location holds the application
+        CHECK(slurp(from / "studio/studio.atlas/beta/data/data.txt") == "carried along");   // user data at the source is never deleted
+        CHECK(!fs::exists(from / ".move.json"));
+        std::cout << "A drive vanishing mid-move reports DRIVE_OFFLINE and the move completes when it returns OK\n";
+    }
+    {   // a crash between commit and cleanup: the destination is authoritative, the cleanup finishes at the next start
+        auto from = freshRoot(), to = freshRoot();
+        PackageStore src(from);
+        auto v = build("8.0.0");                                        // a real executable: the entry is actually launched
+        src.install(id(), ver(pkg, "8.0.0"), v.payload);
+        PackageStore dst(to);
+        PackageStore::failpoint = [](const char* x) { if (std::string(x) == "move-committed") throw Crash(); };
+        try { dst.moveFrom(from); } catch (const Crash&) {}
+        PackageStore::failpoint = nullptr;
+        CHECK(dst.receipt(id()));
+        dst.verify(id());                                               // the destination is authoritative right away
+        CHECK(src.receipt(id()).has_value());                           // the originals are still at the source
+        launchFrom(dst, id());
+        { PackageStore src4(from); CHECK(src4.moveIssues().empty()); }  // the next start finishes the cleanup
+        CHECK(!fs::exists(from / "studio/studio.atlas/beta/receipt.json") && !fs::exists(from / ".move.json"));
+        dst.verify(id());
+        std::cout << "A crash between commit and cleanup recovers at the next start OK\n";
+    }
+    {   // cleanup interrupted halfway: some originals deleted, some not, finished on the next start
+        auto from = freshRoot(), to = freshRoot();
+        PackageStore src(from);
+        auto v = build("9.0.0", false);
+        src.install(id(), ver(pkg, "9.0.0"), v.payload);
+        src.install(id("stable"), ver(pkg, "9.0.0"), v.payload);
+        PackageStore dst(to);
+        PackageStore::failpoint = [](const char* x) { if (std::string(x) == "move-cleaned-one") throw Crash(); };
+        try { dst.moveFrom(from); } catch (const Crash&) {}
+        PackageStore::failpoint = nullptr;
+        CHECK(!fs::exists(from / "studio/studio.atlas/beta/receipt.json") && fs::exists(from / "studio/studio.atlas/stable/receipt.json"));
+        CHECK(dst.receipt(id()) && dst.receipt(id("stable")));
+        dst.verify(id()); dst.verify(id("stable"));
+        { PackageStore src5(from); CHECK(src5.moveIssues().empty()); }  // the next start deletes the rest
+        CHECK(!fs::exists(from / "studio/studio.atlas/stable/receipt.json") && !fs::exists(from / ".move.json"));
+        dst.verify(id()); dst.verify(id("stable"));
+        std::cout << "Cleanup interrupted halfway finishes on the next start OK\n";
+    }
+    {   // a different volume presented at the destination path is refused and nothing is deleted
+        auto from = freshRoot(), to = freshRoot();
+        PackageStore src(from);
+        auto v = build("10.0.0", false);
+        src.install(id(), ver(pkg, "10.0.0"), v.payload);
+        PackageStore dst(to);
+        PackageStore::failpoint = [](const char* x) { if (std::string(x) == "move-committed") throw Crash(); };
+        try { dst.moveFrom(from); } catch (const Crash&) {}
+        PackageStore::failpoint = nullptr;
+        auto journal = from / ".move.json";
+        auto bytes = slurp(journal);
+        std::string key = "\"to_volume\": \"";
+        auto keyPos = bytes.find(key);
+        CHECK(keyPos != std::string::npos);
+        auto recorded = bytes.substr(keyPos + key.size(), bytes.find('"', keyPos + key.size()) - (keyPos + key.size()));
+        CHECK(recorded.rfind("vsn:", 0) == 0);                          // the volume serial is in the journal
+        put(journal, bytes.substr(0, keyPos + key.size()) + "vsn:deadbeef" + bytes.substr(keyPos + key.size() + recorded.size()));   // the drive was swapped
+        { PackageStore src6(from); CHECK(src6.moveIssues().size() == 1 && src6.moveIssues()[0].driveOffline); }
+        CHECK(fs::exists(from / "studio/studio.atlas/beta/receipt.json"));   // nothing was deleted
+        CHECK(slurp(from / "studio/studio.atlas/beta/versions/10.0.0/Atlas.exe") == v.exeBytes);
+        try { dst.moveFrom(from); CHECK(false); } catch (const MoveError& e) { CHECK(e.code == MoveError::DriveOffline); }   // a retry is refused too
+        put(journal, bytes);                                            // the recorded volume returns
+        { PackageStore src7(from); CHECK(src7.moveIssues().empty()); }
+        CHECK(!fs::exists(from / "studio/studio.atlas/beta/receipt.json") && !fs::exists(journal));
+        CHECK(dst.receipt(id()));
+        dst.verify(id());
+        std::cout << "A different volume at the destination path is refused, nothing deleted OK\n";
+    }
+    {   // reconciliation is safe to run repeatedly, explicitly and at every open
+        auto from = freshRoot(), to = freshRoot();
+        PackageStore src(from);
+        auto v = build("11.0.0", false);
+        src.install(id(), ver(pkg, "11.0.0"), v.payload);
+        put(src.dataDir(id()) / "keep.txt", "mine");
+        PackageStore dst(to);
+        PackageStore::failpoint = [](const char* x) { if (std::string(x) == "move-committed") throw Crash(); };
+        try { dst.moveFrom(from); } catch (const Crash&) {}
+        PackageStore::failpoint = nullptr;
+        PackageStore s(from);
+        for (int i = 0; i < 3; ++i) s.reconcileMoves();
+        CHECK(s.moveIssues().empty() && !fs::exists(from / ".move.json"));
+        CHECK(!fs::exists(from / "studio/studio.atlas/beta/receipt.json"));
+        CHECK(slurp(from / "studio/studio.atlas/beta/data/keep.txt") == "mine");   // the source keeps user data
+        for (int i = 0; i < 2; ++i) { PackageStore r(from); CHECK(r.moveIssues().empty() && r.installed().empty()); }
+        CHECK(dst.receipt(id()));
+        dst.verify(id());
+        CHECK(slurp(dst.dataDir(id()) / "keep.txt") == "mine");
+        std::cout << "Repeated reconciliation is safe OK\n";
+    }
+}
+
 #ifdef _WIN32
 static void launchVersusUpdate() {
     auto pkg = atlas();
@@ -457,6 +586,7 @@ int main(int argc, char** argv) {
         manifests();
         archives();
         installs();
+        moveJournal();
 #ifdef _WIN32
         launchVersusUpdate();
 #endif

@@ -17,9 +17,17 @@ struct HostFacts {
 };
 HostFacts detectHost();
 
+struct InventoryFile {
+    std::string path;          // relative, forward slashes. One file the archive must contain
+    std::string sha256;        // lower-case hex of the file's bytes
+    uint64_t length = 0;
+};
 struct Artifact {
     std::string os, arch, minOs, libc, minLibc, file, entry;
     std::string component;     // empty for the base artifact
+    // Every file an archive artifact contains, authenticated by the signed manifest. Empty means a single
+    // file whose hash is the artifact hash. The entry must be one of these paths whenever this is non-empty.
+    std::vector<InventoryFile> inventory;
 };
 
 enum class SelectError {

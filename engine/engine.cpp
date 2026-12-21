@@ -59,7 +59,7 @@ bool applied(std::future<bool> f) {
 json Engine::redact(json v) {
     if (v.is_object()) {
         for (auto& [k, x] : v.items()) {
-            if (k == "code" || k == "invite" || k == "secret" || k == "token") x = "[redacted]";
+            if (k == "code" || k == "reply" || k == "invite" || k == "secret" || k == "token") x = "[redacted]";
             else x = redact(x);
         }
     } else if (v.is_array()) for (auto& x : v) x = redact(x);
@@ -84,6 +84,9 @@ json Engine::status() {
                 {"error", v.error}, {"notice", v.notice}, {"incoming", describe(v.in, true)}, {"outgoing", describe(v.out, false)},
                 {"received", utf8(v.received)}, {"journal", worker_.journalStatus()}};
     if (v.phase == View::Waiting) out["code"] = v.code;   // the host needs it to share. Logs redact it
+    if (!v.reply.empty()) out["reply"] = v.reply;          // the joiner sends it back to the host
+    if (!v.via.empty()) out["via"] = v.via;
+    if (!v.publicAddress.empty()) out["public_address"] = v.publicAddress;
     return out;
 }
 
@@ -175,6 +178,13 @@ json Engine::dispatch(const std::string& command, const json& p, const json& req
             }
             return {{"sessions",sessions}};
         }
+        if(command=="group-answer"){
+            auto code=str(p,"code");
+            if(code.empty())throw Fail{"INVALID_REQUEST","A reply code is required"};
+            try{hub_->answer(str(p,"session"),code);}
+            catch(const std::exception& e){throw Fail{"FAILED",e.what()};}
+            return {{"applied",true}};
+        }
         if(command=="group-approve"||command=="group-close"){
             auto id=str(p,"session");
             auto v=hub_->view(id);
@@ -211,6 +221,12 @@ json Engine::dispatch(const std::string& command, const json& p, const json& req
         auto code = str(p, "code");
         if (code.empty()) throw Fail{"INVALID_REQUEST", "A join code is required"};
         if (!applied(worker_.start(cfg, code))) throw Fail{"CONFLICT", "A tunnel is already open"};
+        return {{"applied", true}};
+    }
+    if (command == "answer") {
+        auto code = str(p, "code");
+        if (code.empty()) throw Fail{"INVALID_REQUEST", "A reply code is required"};
+        if (!applied(worker_.answer(code))) throw Fail{"CONFLICT", "The tunnel is not waiting for a reply"};
         return {{"applied", true}};
     }
     if (command == "close") { applied(worker_.close()); return {{"applied", true}}; }

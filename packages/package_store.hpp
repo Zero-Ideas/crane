@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <stdexcept>
 
 namespace crane::packages {
 namespace fs = std::filesystem;
@@ -62,6 +63,15 @@ std::string launchJsonOf(const Package& pkg);
 struct RepairReport { std::vector<std::string> restored, keptModified; };
 struct CacheReport { std::vector<std::string> removed, skipped; uint64_t bytes = 0; };
 struct MoveReport { std::vector<std::string> moved, refused; };
+// Why a journaled move could not be reconciled. The journal is kept and nothing is deleted.
+struct MoveIssue { bool driveOffline = false; std::string message; };
+// A move refused before anything was deleted. DriveOffline: the destination volume is absent, or a different
+// volume is presented at the recorded destination path. Mismatch: the destination does not hold what the journal recorded.
+struct MoveError : std::runtime_error {
+    enum Code { DriveOffline, Mismatch };
+    Code code;
+    MoveError(Code c, const std::string& m) : std::runtime_error(m), code(c) {}
+};
 
 // Held while a slot's active version is being decided or used to start something. One holder at a time, across threads and
 // processes, so a launch and an update commit are never interleaved.
@@ -74,6 +84,10 @@ class PackageStore {
     void writeAtomic(const fs::path& file, const std::string& bytes);
     Receipt build(const PackageId&, const Package&, const std::string& version, const std::string& digest, const fs::path& dir) const;
     Activation publish(const PackageId&, const Receipt&, const std::function<void()>& authorize);
+    // Reconciles every move journal found at `srcRoot`: discards staging of moves interrupted before their commit,
+    // finishes the deletion of verified originals for moves interrupted after it. Fills moveIssues_, never throws.
+    MoveReport reconcileMovesAt(const fs::path& srcRoot);
+    std::vector<MoveIssue> moveIssues_;
 public:
     // Test hook. Throwing simulates power loss at the named step.
     static inline std::function<void(const char*)> failpoint;
@@ -110,6 +124,18 @@ public:
     // Copies every verifiable install from another root into this one. Anything that fails verification is refused and
     // listed. The source is never changed. This is both a safe move (delete the source afterwards) and a verified import.
     MoveReport importFrom(const fs::path& otherRoot);
+    // The journaled move: reserve destination space, copy into staging, rehash, commit the receipts through a journal
+    // at the source (prepared, copied, committed, cleaned), then delete only the verified owned originals. Refused
+    // while a source application is running. A destination that vanishes, or comes back as a different volume, throws
+    // MoveError::DriveOffline and the source keeps working. The source is never changed before the commit.
+    MoveReport moveFrom(const fs::path& otherRoot);
+    // Finishes or discards the interrupted moves journaled at this root. Runs when the store opens and before every
+    // retry. Safe to repeat. Unresolved journals are reported in moveIssues() and never delete anything.
+    MoveReport reconcileMoves() {
+        try { return reconcileMovesAt(root_); }
+        catch (const std::exception& e) { moveIssues_.push_back({false, e.what()}); return {}; }
+    }
+    const std::vector<MoveIssue>& moveIssues() const { return moveIssues_; }
     // Removes only what this store manages and no longer needs. Never follows links and never deletes unmanaged files.
     CacheReport cleanCache();
 };

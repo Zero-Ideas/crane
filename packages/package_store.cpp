@@ -4,6 +4,7 @@
 #include "download.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -120,6 +122,91 @@ FileMap stage(const Package& pkg, const Payload& payload, const fs::path& tmp) {
             if (path == keep || path.rfind(keep + "/", 0) == 0 || payload.entry == keep) bad("preserved data conflicts with an installed file: " + keep);
     return actual;
 }
+
+// ---- journaled moves --------------------------------------------------------------
+// One durable journal per store at <source root>/.move.json. A phase is written before the step it describes is
+// performed: prepared (locations and both volume identities recorded), copied (every file staged and rehashed
+// against the receipt), committed (the destination receipts are authoritative), cleaned (the verified owned
+// originals at the source are gone). The journal lives at the source, so it survives the destination disappearing.
+constexpr const char* MoveJournalFile = ".move.json";
+
+// Identity of the volume holding `p`. Absent when there is no volume at all, which is DRIVE_OFFLINE. The volume
+// serial is used on Windows and st_dev elsewhere; when the query is refused but the path exists, the root path
+// stands in so a move can still be reconciled on filesystems without a serial.
+std::optional<std::string> volumeIdOf(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return std::nullopt;
+#ifdef _WIN32
+    DWORD serial = 0;
+    auto root = p.root_path().wstring();
+    if (!root.empty() && GetVolumeInformationW(root.c_str(), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0)) {
+        char h[9];
+        std::snprintf(h, sizeof h, "%08x", serial);
+        return "vsn:" + std::string(h);
+    }
+#else
+    struct stat st;
+    if (::stat(p.string().c_str(), &st) == 0) return "dev:" + std::to_string((uint64_t)st.st_dev);
+#endif
+    return "path:" + p.root_path().generic_string();
+}
+
+struct MoveAppRec {
+    std::string publisher, package, slot, version, digest, staging;
+    bool committed = false, cleaned = false;
+    std::string key() const { return publisher + "~" + package + "~" + slot; }
+};
+struct MoveJournalRec { fs::path from, to; std::string fromVolume, toVolume, phase; std::vector<MoveAppRec> apps; };
+
+MoveAppRec appFromJson(const json& a) {
+    MoveAppRec app;
+    app.publisher = a.value("publisher", ""); app.package = a.value("package", ""); app.slot = a.value("slot", "");
+    app.version = a.value("version", ""); app.digest = a.value("digest", ""); app.staging = a.value("staging", "");
+    app.committed = a.value("committed", false); app.cleaned = a.value("cleaned", false);
+    return app;
+}
+// A journal is honored only when every identity in it is a plain part name and the version cannot escape a root.
+bool usableApp(const MoveAppRec& a) {
+    if (!validPart(a.publisher) || !validPart(a.package) || !validPart(a.slot)) return false;
+    return !a.version.empty() && a.version.size() <= 96 && a.version.find_first_of("/\\") == std::string::npos && a.version[0] != '.';
+}
+// The staging path in a journal is acted on only when it is a .move- folder inside the recorded destination.
+bool safeStaging(const fs::path& toRoot, const std::string& staging) {
+    fs::path p(staging);
+    if (p.filename().string().rfind(".move-", 0) != 0) return false;
+    std::error_code ec;
+    auto rel = fs::relative(p, toRoot, ec).generic_string();
+    return !ec && !rel.empty() && rel.rfind("..", 0) != 0;
+}
+std::optional<MoveJournalRec> readMoveJournal(const fs::path& file, json& doc) {
+    std::ifstream in(file, std::ios::binary);
+    doc = json::parse(in, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object() || !doc.contains("apps") || !doc["apps"].is_array()) return std::nullopt;
+    MoveJournalRec j;
+    j.from = fs::path(doc.value("from", std::string())); j.to = fs::path(doc.value("to", std::string()));
+    j.fromVolume = doc.value("from_volume", std::string()); j.toVolume = doc.value("to_volume", std::string());
+    j.phase = doc.value("phase", "");
+    if (j.from.empty() || j.to.empty() || j.toVolume.empty()) return std::nullopt;
+    for (auto& a : doc["apps"]) {
+        auto app = appFromJson(a);
+        if (!usableApp(app)) return std::nullopt;
+        j.apps.push_back(std::move(app));
+    }
+    return j;
+}
+// Leases live at the root a process was started from. Only liveness is checked here; deletion happens in the cleanup.
+size_t liveLeaseCount(const fs::path& root, const std::string& key) {
+    std::error_code ec;
+    auto dir = root / "leases" / key;
+    if (!fs::exists(dir, ec)) return 0;
+    size_t live = 0;
+    for (auto& e : fs::directory_iterator(dir, ec)) {
+        long pid = 0;
+        { std::ifstream in(e.path()); in >> pid; }
+        if (pidAlive(pid)) ++live;
+    }
+    return live;
+}
 }
 
 std::vector<std::string> permissionsOf(const Package& pkg) {
@@ -148,6 +235,8 @@ PackageStore::PackageStore(fs::path root) : root_(std::move(root)) {
     std::error_code ec;
     fs::create_directories(root_ / "leases", ec);
     if (ec || !fs::is_directory(root_)) storage("cannot use the package folder " + root_.string());
+    try { reconcileMovesAt(root_); }                                                     // an interrupted move is finished or
+    catch (const Error& e) { moveIssues_.push_back({false, e.what() }); }                // discarded before anything else runs
 }
 fs::path PackageStore::slotDir(const PackageId& id) const {
     if (!validPart(id.publisher) || !validPart(id.package) || !validPart(id.slot)) throw Error(Err::Malformed, "unusable package identity");
@@ -194,6 +283,57 @@ std::optional<Receipt> fromFile(const fs::path& file) {
     for (auto& p : doc.value("permissions", json::array())) if (p.is_string()) r.permissions.push_back(p.get<std::string>());
     r.launch = doc.value("launch", "");
     return r;
+}
+
+// Deletes the verified owned originals of `app` at the source of a move, but only after the destination receipt and
+// its every file match the journal exactly. User data at the source is never deleted. Records an issue and returns
+// false when anything is not exactly as the journal recorded; the journal then stays for the next start.
+bool cleanMovedApp(const MoveJournalRec& j, const MoveAppRec& app, std::vector<MoveIssue>& issues, std::vector<std::string>& refused) {
+    auto dstSlot = j.to / app.publisher / app.package / app.slot;
+    auto rr = fromFile(dstSlot / "receipt.json");
+    if (!rr || rr->id.publisher != app.publisher || rr->id.package != app.package || rr->id.slot != app.slot
+        || rr->version != app.version || rr->digest != app.digest) {
+        issues.push_back({false, "the destination receipt of " + app.key() + " does not match the move journal"});
+        refused.push_back(app.key() + ": the destination does not match the journal");
+        return false;
+    }
+    try {
+        if (listFiles(dstSlot / "versions" / app.version) != rr->files) throw Error(Err::Repository, "files differ from the receipt");
+    } catch (const Error& e) {
+        issues.push_back({false, "the destination copy of " + app.key() + " is not verified: " + e.what()});
+        refused.push_back(app.key() + ": the destination copy is not verified");
+        return false;
+    }
+    auto srcSlot = j.from / app.publisher / app.package / app.slot;
+    auto srcReceipt = fromFile(srcSlot / "receipt.json");
+    if (!srcReceipt) return true;                     // an earlier pass already cleaned this one
+    if (liveLeaseCount(j.from, app.key()) > 0) {      // the move rule waits for process exit; a live app is left alone
+        issues.push_back({false, "the application " + app.key() + " is still running from the source"});
+        refused.push_back(app.key() + ": still running at the source");
+        return false;
+    }
+    try {
+        for (auto& [path, meta] : listFiles(srcSlot / "versions" / srcReceipt->version))   // what remains must still be receipted bytes
+            if (auto it = srcReceipt->files.find(path); it != srcReceipt->files.end() && it->second != meta)
+                throw Error(Err::Repository, "the source file " + path + " changed");
+    } catch (const Error& e) {
+        issues.push_back({false, "the source originals of " + app.key() + " cannot be verified: " + e.what()});
+        refused.push_back(app.key() + ": the source cannot be verified");
+        return false;
+    }
+    std::error_code ec;
+    fs::remove_all(srcSlot / "versions", ec);
+    fs::remove(srcSlot / "receipt.json", ec);         // removed last: its presence marks the originals
+    fs::remove(srcSlot / "pending.json", ec);
+    fs::remove(srcSlot / "ack.json", ec);
+    fs::remove_all(j.from / "leases" / app.key(), ec);
+    if (fs::is_empty(srcSlot, ec)) { fs::remove(srcSlot, ec); fs::remove(srcSlot.parent_path(), ec); fs::remove(srcSlot.parent_path().parent_path(), ec); }
+    if (fs::exists(srcSlot / "receipt.json", ec)) {   // something refused deletion: finish on the next start
+        issues.push_back({false, "the originals of " + app.key() + " could not be deleted at the source"});
+        refused.push_back(app.key() + ": the originals could not be deleted");
+        return false;
+    }
+    return true;
 }
 }
 
@@ -470,6 +610,184 @@ MoveReport PackageStore::importFrom(const fs::path& other) {
     return report;
 }
 
+// Reconciles the move journal at `srcRoot`. Before the commit the source is authoritative: the staging copy at the
+// destination is discarded and the application keeps working from the source. After the commit the destination is
+// authoritative and the only remaining step is deleting the owned originals. A destination volume that is absent,
+// or a different volume presented at the recorded path, is reported as an issue and nothing is discarded or deleted.
+MoveReport PackageStore::reconcileMovesAt(const fs::path& srcRoot) {
+    moveIssues_.clear();
+    MoveReport report;
+    auto journalFile = srcRoot / MoveJournalFile;
+    std::error_code ec;
+    if (!fs::exists(journalFile, ec)) return report;
+    json doc;
+    auto j = readMoveJournal(journalFile, doc);
+    if (!j) {                                          // fail closed: an unreadable journal is never deleted
+        moveIssues_.push_back({false, "the move journal at " + journalFile.string() + " is unreadable"});
+        return report;
+    }
+    auto nowVolume = volumeIdOf(j->to);
+    if (!nowVolume) {
+        moveIssues_.push_back({true, "the destination drive of the move from " + j->from.string() + " is not available"});
+        return report;
+    }
+    if (*nowVolume != j->toVolume) {
+        moveIssues_.push_back({true, "a different volume is presented at the destination path " + j->to.string()});
+        return report;
+    }
+    bool done = true;
+    for (size_t i = 0; i < doc["apps"].size(); ++i) {
+        auto app = appFromJson(doc["apps"][i]);
+        if (app.cleaned) continue;
+        if (!app.committed) {                          // interrupted before the commit: the source stays authoritative
+            if (safeStaging(j->to, app.staging)) { std::error_code ig; fs::remove_all(fs::path(app.staging), ig); }
+            else { moveIssues_.push_back({false, "the journal names a staging folder outside the destination: " + app.staging}); done = false; }
+            continue;
+        }
+        if (cleanMovedApp(*j, app, moveIssues_, report.refused)) {
+            doc["apps"][i]["cleaned"] = true;
+            writeAtomic(journalFile, doc.dump(2));     // durable before the next original is touched
+        } else done = false;
+    }
+    if (done) {                                        // every app reached its durable end: phase cleaned, journal goes
+        doc["phase"] = "cleaned";
+        writeAtomic(journalFile, doc.dump(2));
+        std::error_code ig;
+        fs::remove(journalFile, ig);
+    }
+    return report;
+}
+
+// The journaled move of every verifiable install from `other` into this root. Decisions.md section 17: wait for
+// process exit, reserve destination space, copy into staging, rehash, atomically change the receipts through a
+// recovery journal, then delete only verified owned originals. A missing drive yields MoveError::DriveOffline.
+MoveReport PackageStore::moveFrom(const fs::path& other) {
+    std::error_code ec;
+    if (!fs::exists(other, ec)) throw Error(Err::Storage, "the source folder is not available: " + other.string());
+    if (fs::weakly_canonical(other, ec) == fs::weakly_canonical(root_, ec)) throw Error(Err::Storage, "a store cannot be moved onto itself");
+    PackageStore src(other);                           // opening the source reconciles any earlier attempt first
+    for (auto& i : src.moveIssues())
+        if (i.driveOffline) throw MoveError(MoveError::DriveOffline, i.message);
+    if (!src.moveIssues().empty()) throw Error(Err::Repository, src.moveIssues().front().message);   // an unresolved journal is never overridden
+
+    MoveReport report;
+    struct Candidate { PackageId id; Receipt receipt; };
+    std::vector<Candidate> candidates;
+    for (auto& appId : src.installed()) {
+        auto label = appId.key();
+        try {
+            auto r = src.receipt(appId);
+            if (listFiles(src.versionDir(appId, r->version)) != r->files) { report.refused.push_back(label + ": files differ from the receipt"); continue; }
+            if (fs::exists(slotDir(appId), ec)) { report.refused.push_back(label + ": already installed here"); continue; }
+            if (src.liveLeases(appId) > 0) { report.refused.push_back(label + ": close the application before moving it"); continue; }   // wait for process exit
+            candidates.push_back({appId, *r});
+        } catch (const Error& e) { report.refused.push_back(label + ": " + e.what()); }
+    }
+    if (candidates.empty()) return report;
+
+    uint64_t needed = 0;                               // reserve destination space before anything is copied
+    for (auto& c : candidates) for (auto& [path, meta] : c.receipt.files) needed += meta.first;
+    std::error_code sp;
+    auto space = fs::space(root_, sp);
+    if (!sp && space.available < needed + reserveMargin) throw Error(Err::Budget, "there is not enough free space to move these applications");
+    auto toVolume = volumeIdOf(root_);
+    if (!toVolume) throw MoveError(MoveError::DriveOffline, "the destination drive is not available: " + root_.string());
+    auto fromVolume = volumeIdOf(other);
+
+    auto jid = randomId();
+    auto journalFile = other / MoveJournalFile;
+    json doc;
+    doc["id"] = jid;
+    doc["from"] = other.generic_string(); doc["to"] = root_.generic_string();
+    doc["from_volume"] = fromVolume.value_or("path:" + other.root_path().generic_string());
+    doc["to_volume"] = *toVolume;
+    doc["phase"] = "prepared";
+    doc["apps"] = json::array();
+    for (auto& c : candidates)
+        doc["apps"].push_back({{"publisher", c.id.publisher}, {"package", c.id.package}, {"slot", c.id.slot},
+                               {"version", c.receipt.version}, {"digest", c.receipt.digest},
+                               {"staging", (slotDir(c.id).parent_path() / (".move-" + jid + "-" + c.id.slot)).generic_string()},
+                               {"committed", false}, {"cleaned", false}});
+    writeAtomic(journalFile, doc.dump(2));             // prepared: the locations and both volume identities, before anything is performed
+    hit("move-prepared");
+
+    bool durable = false;                              // once true a crash leaves the journal in charge
+    try {
+        for (size_t i = 0; i < doc["apps"].size(); ++i) {              // copy into staging on the destination, then rehash
+            auto app = appFromJson(doc["apps"][i]);
+            PackageId pid{app.publisher, app.package, app.slot};
+            std::error_code ce, de;
+            fs::create_directories(fs::path(app.staging) / "versions", ce);
+            fs::copy(src.versionDir(pid, app.version), fs::path(app.staging) / "versions" / app.version, fs::copy_options::recursive, ce);
+            if (!ce && fs::exists(src.dataDir(pid), de)) fs::copy(src.dataDir(pid), fs::path(app.staging) / "data", fs::copy_options::recursive, ce);
+            else fs::create_directories(fs::path(app.staging) / "data", ce);
+            if (!ce) {
+                std::error_code re;
+                fs::copy_file(src.slotPath(pid) / "receipt.json", fs::path(app.staging) / "receipt.json", fs::copy_options::none, re);
+                ce = re;
+            }
+            if (ce) {
+                if (!volumeIdOf(root_)) throw MoveError(MoveError::DriveOffline, "the destination drive disappeared during the move");
+                throw Error(Err::Storage, "cannot copy " + app.key() + ": " + ce.message());
+            }
+            if (listFiles(fs::path(app.staging) / "versions" / app.version) != candidates[i].receipt.files)
+                throw Error(Err::Repository, "the copy of " + app.key() + " does not match its receipt");
+            hit("move-app-copied");
+        }
+        doc["phase"] = "copied";
+        writeAtomic(journalFile, doc.dump(2));
+        durable = true;
+        hit("move-copied");
+
+        for (size_t i = 0; i < doc["apps"].size(); ++i) {              // the rename is the atomic commit of one app
+            auto app = appFromJson(doc["apps"][i]);
+            std::error_code ce;
+            fs::remove_all(slotDir({app.publisher, app.package, app.slot}), ce);   // refused at prepare when it existed, so this is never a receipted install
+            fs::rename(fs::path(app.staging), slotDir({app.publisher, app.package, app.slot}), ce);
+            if (ce) {
+                if (!volumeIdOf(root_)) throw MoveError(MoveError::DriveOffline, "the destination drive disappeared during the move");
+                throw Error(Err::Storage, "cannot place " + app.key() + ": " + ce.message());
+            }
+            doc["apps"][i]["committed"] = true;
+            writeAtomic(journalFile, doc.dump(2));                     // each commit is durable before the next starts
+            report.moved.push_back(app.key());
+        }
+        doc["phase"] = "committed";
+        writeAtomic(journalFile, doc.dump(2));
+        hit("move-committed");
+
+        MoveJournalRec live{other, root_, fromVolume.value_or(""), *toVolume, "committed", {}};
+        for (size_t i = 0; i < doc["apps"].size(); ++i) {
+            auto app = appFromJson(doc["apps"][i]);
+            if (cleanMovedApp(live, app, moveIssues_, report.refused)) {   // delete only the verified owned originals
+                doc["apps"][i]["cleaned"] = true;
+                writeAtomic(journalFile, doc.dump(2));
+                hit("move-cleaned-one");
+            }
+        }
+        bool all = true;
+        for (auto& a : doc["apps"]) if (!a.value("cleaned", false)) all = false;
+        if (all) {
+            doc["phase"] = "cleaned";
+            writeAtomic(journalFile, doc.dump(2));
+            hit("move-cleaned");
+            std::error_code ig;
+            fs::remove(journalFile, ig);
+        }
+        return report;
+    } catch (const MoveError&) { throw; }                              // a missing drive: the journal stays for reconciliation
+    catch (...) {
+        std::error_code ig;
+        if (!durable) {                                                // nothing was committed: abandon the attempt cleanly
+            if (!volumeIdOf(root_)) throw MoveError(MoveError::DriveOffline, "the destination drive disappeared during the move");   // the journal stays
+            for (auto& a : doc["apps"])
+                if (safeStaging(root_, a.value("staging", std::string()))) fs::remove_all(fs::path(a.value("staging", std::string())), ig);
+            fs::remove(journalFile, ig);
+        }
+        throw;
+    }
+}
+
 CacheReport PackageStore::cleanCache() {
     CacheReport report;
     std::error_code ec;
@@ -496,13 +814,15 @@ CacheReport PackageStore::cleanCache() {
             if (n.rfind(".tmp-", 0) == 0 || n.rfind(".old-", 0) == 0) drop(e.path());
         }
     }
-    // Leftovers of interrupted imports can sit where no install exists yet, so scan the whole managed tree.
+    // Leftovers of interrupted imports and moves can sit where no install exists yet, so scan the whole managed tree.
     for (auto& pub : fs::directory_iterator(root_, ec)) {
         if (!pub.is_directory(ec) || pub.path().filename() == "leases" || linkLike(pub.path())) continue;
         for (auto& pkg : fs::directory_iterator(pub.path(), ec))
             if (!linkLike(pkg.path()) && pkg.is_directory(ec))
-                for (auto& e : fs::directory_iterator(pkg.path(), ec))
-                    if (e.path().filename().string().rfind(".import-", 0) == 0) drop(e.path());
+                for (auto& e : fs::directory_iterator(pkg.path(), ec)) {
+                    auto n = e.path().filename().string();
+                    if (n.rfind(".import-", 0) == 0 || n.rfind(".move-", 0) == 0) drop(e.path());
+                }
     }
     return report;
 }

@@ -38,6 +38,10 @@ static int guestProcess(){
 static void twoProcesses(const fs::path& base,char* executable){
     Peer peer(base);
     peer.start({"Sender","","","127.0.0.1"});
+    for(auto until=Clock::now()+20s;peer.view.phase!=View::Waiting;){   // a direct invite exists once candidates are gathered
+        peer.tick();require(peer.view.error.empty()&&Clock::now()<until,"invite not ready");
+        std::this_thread::sleep_for(2ms);
+    }
     std::ofstream(base/"proof.txt")<<"proof";
     auto invite=peer.view.code+"\n";
 #ifdef _WIN32
@@ -159,6 +163,59 @@ static void recovery(const fs::path& base,std::string mode){
     std::cout<<"Reused "<<saved<<" bytes"<<std::endl;
 }
 
+// The internet path: no local listener, so the joiner's reply travels back as a pasted code.
+// slowHost waits past the point where ICE gives up on the joiner's side, which the joiner must survive.
+static void replyCodes(const fs::path& base,bool slowHost=false,std::string ice={}){
+    Peer a(base/"ra"),b(base/"rb"),c(base/"rc");
+    auto wait=[&](auto pred,auto limit){
+        auto deadline=Clock::now()+limit;
+        while(!pred()){
+            a.tick();b.tick();c.tick();
+            require(a.view.error.empty(),("A: "+a.view.error).c_str());
+            require(b.view.error.empty(),("B: "+b.view.error).c_str());
+            require(Clock::now()<deadline,"reply code test timed out");
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    a.start({"Alice","",ice,"192.0.2.1"});   // a documentation address: binding fails, so no local delivery
+    wait([&]{return a.view.phase==View::Waiting;},20s);
+    require(a.view.endpoint.empty(),"local listener should be unavailable");
+    auto invite=a.view.code;
+    b.start({"Bob","",ice},invite);
+    wait([&]{return !b.view.reply.empty();},20s);
+    if(!ice.empty()){
+        require(!a.view.publicAddress.empty() && !b.view.publicAddress.empty(),"STUN server reported no public address");
+        std::cout<<"STUN public addresses: host "<<a.view.publicAddress<<", joiner "<<b.view.publicAddress<<std::endl;
+    }
+    auto reply=b.view.reply;
+    require(b.view.peer=="Alice" && b.view.phase==View::Joining,"joiner state");
+    // Mismatched codes are refused with a reason and change nothing.
+    c.start({"Carol","","","192.0.2.1"});
+    wait([&]{return c.view.phase==View::Waiting;},20s);
+    bool refused=false;
+    try{c.answer(reply);}catch(const std::exception& e){refused=std::string(e.what()).find("different invitation")!=std::string::npos;}
+    require(refused && c.view.phase==View::Waiting,"foreign reply accepted");
+    refused=false;
+    try{a.answer(invite);}catch(const std::exception& e){refused=std::string(e.what()).find("invite code")!=std::string::npos;}
+    require(refused,"invite accepted as reply");
+    c.close();
+    if(slowHost){
+        std::cout<<"Holding the reply for 50 s, past the joiner's ICE timeout..."<<std::endl;
+        auto until=Clock::now()+50s;
+        while(Clock::now()<until){a.tick();b.tick();require(b.view.error.empty(),("B: "+b.view.error).c_str());std::this_thread::sleep_for(5ms);}
+        require(b.view.phase==View::Joining && b.view.reply==reply,"reply changed while waiting");
+    }
+    a.answer(reply);
+    require(a.view.phase==View::Approval && a.view.peer=="Bob","reply did not reach approval");
+    a.approve();
+    wait([&]{return a.view.phase==View::Online&&b.view.phase==View::Online;},30s);
+    require(a.view.resumeSession==b.view.resumeSession && !a.view.resumeSession.empty(),"resume binding");
+    a.offer({base/"reply.txt"});wait([&]{return b.view.in.pending;},20s);
+    b.accept(base/"replied");wait([&]{return !a.view.out&&!b.view.in;},20s);
+    require(fs::exists(b.view.received/"reply.txt"),"reply-code transfer");
+    std::cout<<"Reply code connection "<<(slowHost?"after ICE timeout ":"")<<"OK ("<<invite.size()<<" + "<<reply.size()<<" characters)"<<std::endl;
+}
+
 int main(int argc,char** argv){
     if(sodium_init()<0)return 1;
     rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();
@@ -166,6 +223,16 @@ int main(int argc,char** argv){
     try{
         if(argc==4&&std::string(argv[1])=="--recovery"){
             recovery(fs::canonical(fs::path(argv[2])),argv[3]);rtcCleanup();return 0;
+        }
+        if(argc==3&&std::string(argv[1])=="--slow-reply"){
+            auto base=fs::canonical(fs::path(argv[2]));
+            std::ofstream(base/"reply.txt")<<"hello";
+            replyCodes(base,true);rtcCleanup();return 0;
+        }
+        if(argc==3&&std::string(argv[1])=="--stun"){   // needs internet access: asks the default public STUN server
+            auto base=fs::canonical(fs::path(argv[2]));
+            std::ofstream(base/"reply.txt")<<"hello";
+            replyCodes(base,false,DefaultIce);rtcCleanup();return 0;
         }
         if(argc>1 && std::string(argv[1])=="--guest"){
             auto rc=guestProcess();rtcCleanup();return rc;
@@ -200,7 +267,7 @@ int main(int argc,char** argv){
         a.start(host);wait([&]{return a.view.phase==View::Waiting;});
         std::string invite=a.view.code;
         require(invite.find_first_of("#:")==std::string::npos,"combined address and code");
-        if(host.broker.empty())require(invite.size()==30 && a.view.endpoint.starts_with("127.0.0.1:"),"LAN code");
+        if(host.broker.empty())require(invite.size()>100 && a.view.via=="direct" && a.view.endpoint.starts_with("127.0.0.1:"),"direct code");
         else require(invite.size()==22,"broker code");
         b.start(guest,invite);wait([&]{return a.view.phase==View::Approval;});
         require(a.view.peer=="Bob","bad display name");
@@ -264,9 +331,17 @@ int main(int argc,char** argv){
         for(int i=0;i<5000 && b.view.phase!=View::Idle;i++){b.tick();std::this_thread::sleep_for(1ms);}
         require(b.view.phase==View::Idle && fs::exists(received/"zero"),"disconnect or retention failed");
         b.start(guest,invite);
-        for(int i=0;i<5000 && b.view.phase!=View::Idle;i++){b.tick();std::this_thread::sleep_for(1ms);}
-        require(b.view.phase==View::Idle,"expired invite");
+        if(host.broker.empty()){
+            // Without a server a joiner cannot tell that the host has gone. It waits, sends nothing and never connects.
+            for(auto until=Clock::now()+2s;Clock::now()<until;){b.tick();std::this_thread::sleep_for(1ms);}
+            require(b.view.phase==View::Joining && !b.view.reply.empty() && b.view.error.empty(),"stale invite");
+            b.close();
+        }else{
+            for(int i=0;i<5000 && b.view.phase!=View::Idle;i++){b.tick();std::this_thread::sleep_for(1ms);}
+            require(b.view.phase==View::Idle,"expired invite");
+        }
         std::cout<<"Decline, cancellation, disconnect, retention, expired code OK"<<std::endl;
+        if(host.broker.empty())replyCodes(base);
         twoProcesses(base,argv[0]);
         fs::remove_all(base);
     }catch(std::exception& e){std::cerr<<e.what()<<std::endl;result=1;}

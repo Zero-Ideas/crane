@@ -47,6 +47,51 @@ static void publish(Repo& r, Blobs& blobs, const std::string& v, const std::stri
     blobs.data["apps/crane/app.exe"] = build;
 }
 
+// Minimal ustar writer: only what packages::extract reads, so every archive byte stays under test control.
+static std::string tarOf(const std::map<std::string, std::string>& members, const std::vector<std::string>& dirs = {}) {
+    std::string out;
+    auto header = [&](const std::string& name, const std::string& data, char type) {
+        char h[512] = {};
+        std::memcpy(h, name.data(), std::min(name.size(), size_t(100)));
+        std::snprintf(h + 124, 12, "%011lo", (unsigned long)data.size());    // size in octal
+        std::memcpy(h + 257, "ustar\0" "00", 8);
+        h[156] = type;
+        std::memset(h + 148, ' ', 8);
+        unsigned sum = 0;
+        for (size_t i = 0; i < 512; ++i) sum += (unsigned char)h[i];
+        std::snprintf(h + 148, 8, "%06o", sum);                              // digits, NUL, space: what tar expects
+        out.append(h, 512);
+        out.append(data);
+        out.append((512 - data.size() % 512) % 512, '\0');
+    };
+    for (auto& [name, data] : members) header(name, data, '0');
+    for (auto& dir : dirs) header(dir + "/", {}, '5');
+    out.append(1024, '\0');
+    return out;
+}
+static json inventoryJson(const std::map<std::string, std::string>& members) {
+    json inv = json::array();
+    for (auto& [path, data] : members) inv.push_back({{"path", path}, {"sha256", sha256Hex(data)}, {"length", data.size()}});
+    return inv;
+}
+// Publishes an archive build of `members` with the given signed inventory (which need not match the bytes).
+static void publishArchive(Repo& r, Blobs& blobs, const std::string& v, const std::string& archive, const json& inventory) {
+    json artifacts = json::array({{{"os", "windows"}, {"arch", "x64"}, {"min_os", "10.0.19045"},
+                                   {"file", "app.tar"}, {"entry", "app.exe"}, {"inventory", inventory}}});
+    auto manifest = json{{"schema", 1}, {"package", "crane.core"}, {"version", v}, {"artifacts", artifacts}}.dump();
+    json sums = json::array();
+    for (size_t at = 0; at < archive.size(); at += CHUNK) sums.push_back(sha256Hex(archive.substr(at, CHUNK)));
+    json entry = entryFor(archive);
+    entry["custom"] = {{"chunks", {{"size", CHUNK}, {"sha256", sums}}}};
+    r.studio().paths = json::array({"apps/*/*"});
+    r.studio().withAtlas = false;
+    r.studio().extra = {{"apps/crane/manifest.json", entryFor(manifest)}, {"apps/crane/app.tar", entry}};
+    r.studio().version += 1; r.targetsVersion += 1; r.snapshotVersion += 1; r.timestampVersion += 1;
+    r.publish();
+    blobs.data["apps/crane/manifest.json"] = manifest;
+    blobs.data["apps/crane/app.tar"] = archive;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::cerr << "usage: update_tests <real executable>\n"; return 2; }
     if (sodium_init() < 0) return 1;
@@ -143,6 +188,73 @@ int main(int argc, char** argv) {
         EXPECT(Err::Repository, launcher::updateFromRelease(inst, *r2, s2, rd, otherBlobs, healthy, o2));
         CHECK(inst.active().current.at("core") == "1.1.0");
         std::cout << "Unsigned build refused OK\n";
+
+        // 7. an archive build with a signed inventory installs, passes its trial and activates
+        std::map<std::string, std::string> members;
+        members["app.exe"] = realBuild + std::string("\0arc", 4);
+        members["docs/readme.txt"] = "Crane archive\n";
+        members["licenses/zlib.txt"] = "zlib license";
+        auto inv = inventoryJson(members);
+        publishArchive(repo, blobs, "2.0.0", tarOf(members, {"empty"}), inv);
+        blobs.ranges = 0;
+        auto arc = update(healthy);
+        CHECK(arc.version == "2.0.0" && inst.active().current.at("core") == "2.0.0");
+        auto slot = inst.resolve("core");
+        for (auto& [path, data] : members) CHECK(slurp(slot / path) == data);       // every slot file matches the inventory
+        CHECK(!fs::exists(slot / "extra") && fs::is_directory(slot / "docs"));
+        std::cout << "Archive install activated OK\n";
+
+        // 8. a tampered member (same length, different bytes) is refused before any slot is created
+        auto tampered = members;
+        tampered["docs/readme.txt"] = "Crane archive!";                             // same length, different bytes
+        publishArchive(repo, blobs, "2.1.0", tarOf(tampered), inv);
+        EXPECT_LAUNCHER(launcher::Code::InvalidInput, update(healthy));
+        CHECK(inst.active().current.at("core") == "2.0.0" && !inst.hasSlot("core", "2.1.0"));
+        std::cout << "Tampered archive member refused OK\n";
+
+        // 9. an extra file that is not in the inventory is refused
+        auto extra = members;
+        extra["extra.txt"] = "sneaky";
+        publishArchive(repo, blobs, "2.2.0", tarOf(extra), inv);
+        EXPECT_LAUNCHER(launcher::Code::InvalidInput, update(healthy));
+        CHECK(inst.active().current.at("core") == "2.0.0" && !inst.hasSlot("core", "2.2.0"));
+        std::cout << "Extra archive file refused OK\n";
+
+        // 10. a missing file is refused
+        auto missing = members;
+        missing.erase("docs/readme.txt");
+        publishArchive(repo, blobs, "2.3.0", tarOf(missing), inv);
+        EXPECT_LAUNCHER(launcher::Code::InvalidInput, update(healthy));
+        CHECK(inst.active().current.at("core") == "2.0.0" && !inst.hasSlot("core", "2.3.0"));
+        std::cout << "Missing archive file refused OK\n";
+
+        // 11. a member containing .. is refused by extraction, and nothing is installed
+        auto escape = members;
+        escape["../escape.txt"] = "out";
+        publishArchive(repo, blobs, "2.4.0", tarOf(escape), inv);
+        EXPECT(Err::Malformed, update(healthy));
+        CHECK(inst.active().current.at("core") == "2.0.0" && !inst.hasSlot("core", "2.4.0"));
+        CHECK(!fs::exists(base / "escape.txt") && !fs::exists(base / "staging" / "escape.txt"));
+        std::cout << "Escaping archive member refused OK\n";
+
+        // 12. inventory validation refuses absolute paths, backslashes and duplicates at parse time
+        auto hex64 = [](char c) { return std::string(64, c); };
+        auto artifactWith = [&](json list) {
+            return json::array({{{"os", "windows"}, {"arch", "x64"}, {"file", "app.tar"}, {"entry", "app.exe"}, {"inventory", list}}}).dump();
+        };
+        auto refused = [&](const std::string& text) {
+            ++checks;
+            bool threw = false;
+            try { (void)parseArtifacts(text); } catch (const SelectException&) { threw = true; }
+            if (!threw) throw std::runtime_error(std::string(__FILE__ ":") + std::to_string(__LINE__) + ": expected the inventory to be refused");
+        };
+        refused(artifactWith(json::array({{{"path", "C:/app.exe"}, {"sha256", hex64('a')}, {"length", 1}}})));
+        refused(artifactWith(json::array({{{"path", "app\\.exe"}, {"sha256", hex64('a')}, {"length", 1}}})));
+        refused(artifactWith(json::array({{{"path", "app.exe"}, {"sha256", hex64('a')}, {"length", 1}}, {{"path", "APP.exe"}, {"sha256", hex64('b')}, {"length", 1}}})));
+        auto parsed = parseArtifacts(artifactWith(inv));
+        CHECK(parsed.size() == 1 && parsed[0].inventory.size() == members.size() && parsed[0].inventory[0].path == "app.exe");
+        std::cout << "Inventory validation refused unsafe lists OK\n";
+
         std::error_code ec; fs::remove_all(base, ec);
         std::cout << checks << " checks passed\n";
     } catch (const std::exception& e) { std::cerr << "FAILED: " << e.what() << "\n"; return 1; }

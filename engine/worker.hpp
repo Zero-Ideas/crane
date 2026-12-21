@@ -42,6 +42,7 @@ public:
     std::future<bool> start(Config cfg, std::string invite = {});   // only while Idle
     std::future<bool> close();
     std::future<bool> approve();                                     // only while awaiting approval
+    std::future<bool> answer(std::string reply);                     // host: a pasted reply code, only while waiting
     std::future<bool> offer(Paths sources);
     std::future<bool> accept(ItemsId offer, fs::path destination);   // only the matching pending incoming offer
     std::future<bool> cancel(bool incoming, ItemsId job);            // only the matching job

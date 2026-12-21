@@ -1,5 +1,6 @@
 """Build, test and package Crane on the host platform with pinned dependencies."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -21,6 +22,28 @@ revision = "9818f30a97c7d9a6e00fc86708cd065773d16ec8"
 
 def run(*args):
     subprocess.run(args, check=True)
+
+
+def write_manifest(staging, archive_name):
+    """Write build/Crane-<OS>-<CPU>.manifest.json: this host's artifacts array with the staged inventory.
+
+    Only the launcher consumes it, and only through the signed manifest that carries it (publish-native).
+    Reads the staging folder; never changes what goes into the archive.
+    """
+    entry = {"Windows": "Crane.exe", "Darwin": "Crane.app", "Linux": "Crane"}[system]
+    inventory = []
+    for path in sorted(staging.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            digest = hashlib.sha256()
+            length = 0
+            with open(path, "rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+                    length += len(block)
+            inventory.append({"path": path.relative_to(staging).as_posix(), "sha256": digest.hexdigest(), "length": length})
+    artifacts = [{"os": {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[system],
+                  "arch": arch, "min_os": "", "file": archive_name, "entry": entry, "inventory": inventory}]
+    (Path("build") / (Path(archive_name).stem + ".manifest.json")).write_text(json.dumps(artifacts, indent=1), encoding="utf-8")
 
 
 def download(name, url, digest):
@@ -78,6 +101,8 @@ with tempfile.TemporaryDirectory(prefix="crane-package-", dir=build.parent) as s
     (package / "docs/distribution").mkdir(parents=True, exist_ok=True)
     for guide in ("launcher-preview.md", "conformance.md"):
         shutil.copyfile(Path("docs/distribution") / guide, package / "docs/distribution" / guide)
+    archive_name = f"Crane-{name}-{arch}.zip" if windows else f"Crane-{name}-{arch}.tar.gz"
+    write_manifest(package, archive_name)
     archive = shutil.make_archive(f"build/Crane-{name}-{arch}", "zip" if windows else "gztar", package)
 if os.environ.get("GITHUB_OUTPUT"):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

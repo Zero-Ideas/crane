@@ -1,8 +1,10 @@
 #include "cache.hpp"
 #include "ipc.hpp"
+#include "chrome.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
+#include "host.hpp"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <cstring>
@@ -20,84 +22,15 @@ using namespace crane;
 namespace ui=ImGui;
 
 namespace {
+// The title bar, window edges and fullscreen live in chrome.hpp so the launcher shows the same frame.
+chrome::Frame frame;
 SDL_Window* window=nullptr;
 fs::path managedProfile,managedLauncher;
-bool exiting=false,fullscreen=false;
-bool customFrame=false;
-int dragLeft=0,dragRight=0,barHeight=0;
-SDL_HitTestResult SDLCALL hitTest(SDL_Window* w,const SDL_Point* p,void*){
-    if(fullscreen)return SDL_HITTEST_NORMAL;
-    if(!(SDL_GetWindowFlags(w)&SDL_WINDOW_MAXIMIZED)){
-        int width,height;SDL_GetWindowSize(w,&width,&height);
-        int edge=std::max(4,barHeight/6);
-        bool left=p->x<edge,right=p->x>=width-edge;
-        if(p->y<edge)return left?SDL_HITTEST_RESIZE_TOPLEFT:right?SDL_HITTEST_RESIZE_TOPRIGHT:SDL_HITTEST_RESIZE_TOP;
-        if(p->y>=height-edge)return left?SDL_HITTEST_RESIZE_BOTTOMLEFT:right?SDL_HITTEST_RESIZE_BOTTOMRIGHT:SDL_HITTEST_RESIZE_BOTTOM;
-        if(left)return SDL_HITTEST_RESIZE_LEFT;
-        if(right)return SDL_HITTEST_RESIZE_RIGHT;
-    }
-    if(p->y<barHeight&&p->x>=dragLeft&&p->x<dragRight)return SDL_HITTEST_DRAGGABLE;
-    return SDL_HITTEST_NORMAL;
-}
-void toggleFullscreen();
-void maximize(){
-    if(fullscreen)SDL_SetWindowFullscreen(window,false);
-    else if(SDL_GetWindowFlags(window)&SDL_WINDOW_MAXIMIZED)SDL_RestoreWindow(window);
-    else SDL_MaximizeWindow(window);
-}
-void titleBar(){
-    if(!customFrame)return;
-    ui::PushStyleColor(ImGuiCol_MenuBarBg,ui::GetStyleColorVec4(ImGuiCol_TitleBgActive));
-    bool visible=ui::BeginMainMenuBar();
-    ui::PopStyleColor();
-    if(!visible)return;
-    float em=ui::GetFontSize(),width=roundf(em*2.4f);
-    bool restore=fullscreen||(SDL_GetWindowFlags(window)&SDL_WINDOW_MAXIMIZED);
-    if(ui::BeginMenu("Crane")){
-        if(ui::MenuItem("Minimize"))SDL_MinimizeWindow(window);
-        if(ui::MenuItem(restore?"Restore":"Maximize"))maximize();
-        if(ui::MenuItem("Fullscreen","F11",fullscreen))toggleFullscreen();
-        ui::Separator();
-        if(ui::MenuItem("Close"))exiting=true;
-        ui::EndMenu();
-    }
-    dragLeft=int(ui::GetCursorScreenPos().x);
-    dragRight=int(ui::GetWindowWidth()-width*3);
-    barHeight=int(ui::GetWindowHeight());
-    auto* dl=ui::GetWindowDrawList();
-    auto color=ui::GetColorU32(ImGuiCol_Text);
-    for(int i=0;i<3;++i){
-        ui::SetCursorScreenPos({dragRight+i*width,ui::GetWindowPos().y});
-        ui::PushID(i);
-        bool clicked=ui::InvisibleButton("caption",{width,float(barHeight)});
-        auto p=ui::GetItemRectMin();
-        if(ui::IsItemHovered()||ui::IsItemActive())
-            dl->AddRectFilled(p,ui::GetItemRectMax(),i==2?IM_COL32(165,34,42,255):ui::GetColorU32(ImGuiCol_ButtonHovered));
-        float x=floorf(p.x+width/2),y=floorf(p.y+barHeight/2),r=roundf(em*.29f);
-        if(i==0)dl->AddLine({x-r,y},{x+r,y},color);
-        if(i==1){
-            float d=restore?roundf(r*.55f):0;
-            dl->AddRect({x-r,y-r+d},{x+r+1-d,y+r+1},color);
-            if(restore){
-                dl->AddLine({x-r+d,y-r+d},{x-r+d,y-r},color);
-                dl->AddLine({x-r+d,y-r},{x+r,y-r},color);
-                dl->AddLine({x+r,y-r},{x+r,y+r-d},color);
-                dl->AddLine({x+r,y+r-d},{x+r-d,y+r-d},color);
-            }
-        }
-        if(i==2){
-            dl->AddLine({x-r,y-r},{x+r,y+r},color);
-            dl->AddLine({x-r,y+r},{x+r,y-r},color);
-        }
-        if(clicked){
-            if(i==0)SDL_MinimizeWindow(window);
-            if(i==1)maximize();
-            if(i==2)exiting=true;
-        }
-        ui::PopID();
-    }
-    ui::EndMainMenuBar();
-}
+bool &exiting=frame.closeRequested,&fullscreen=frame.fullscreen,&customFrame=frame.custom;
+int &dragLeft=frame.dragLeft,&dragRight=frame.dragRight,&barHeight=frame.barHeight;
+void toggleFullscreen(){frame.toggleFullscreen();}
+void maximize(){frame.maximize();}
+void titleBar(){frame.draw();}
 Paths picks;
 void enqueuePath(const fs::path& input){
     auto p=input.lexically_normal();
@@ -125,9 +58,6 @@ bool confirm(const char* message){
     int choice=0;
     return SDL_ShowMessageBox(&box,&choice)&&choice==1;
 }
-void toggleFullscreen(){
-    if(SDL_SetWindowFullscreen(window,!fullscreen))fullscreen=!fullscreen;
-}
 
 // SDL may complete a native picker on another thread. Consume results on the UI thread.
 struct Selection {
@@ -154,14 +84,35 @@ struct Desktop {
     Engine engine{home};
     Worker& worker=engine.worker();
     std::unique_ptr<ipc::Server> server;   // lets cranectl attach to this running desktop
-    char name[65]="Guest",invite[384]={},broker[384]={},ice[512]={},ip[64]={};
+    char name[65]="Guest",invite[1024]={},broker[384]={},ice[512]={},ip[64]={};
     std::vector<Delivery> history;
     bool cacheReadable=true;
     std::string uiError;
     bool settings=false,about=false;
     std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> featureWindow{nullptr,SDL_DestroyProcess};
+    // Modules the launcher installed (modules/host.hpp). The feature root follows the launcher's rule: <home>/Launcher,
+    // or the profile itself when the launcher started Crane with --profile. A missing or broken module never stops
+    // Crane; it only leaves a short message.
+    crane::modules::Host features{managedProfile.empty()?home/"Launcher":managedProfile,home};
+    Uint64 nextScan=0;
+    void scanModules(){   // between frames only: a module that was switched off is unloaded here
+        if(SDL_GetTicks()<nextScan)return;
+        nextScan=SDL_GetTicks()+2000;
+        features.rescan();
+    }
+    void drawModules(){
+        for(auto& m:features.loaded)m->api().draw();
+        if(!features.problems.empty()){
+            ui::TextDisabled("%s",features.problems.front().c_str());
+            if(features.problems.size()>1&&ui::IsItemHovered()){
+                std::string all;for(auto& p:features.problems)all+=p+"\n";
+                ui::SetTooltip("%s",all.c_str());
+            }
+        }
+    }
 #include "group.inl"
     Desktop(){
+        std::memcpy(ice,DefaultIce,sizeof DefaultIce);   // the default ICE server. Settings can replace or clear it
         try{server=std::make_unique<ipc::Server>(engine,home);}catch(const std::exception&){}   // another engine already serves this profile
         std::ifstream preference(home/"always-on-top.txt");
         topmost=preference.get()!='0';
@@ -169,6 +120,8 @@ struct Desktop {
         std::ifstream f(home/"profile.txt");
         if(f){f.getline(name,sizeof name);f.getline(broker,sizeof broker);}
         refresh();
+        crane::modules::useImGui(features.abi());   // modules draw into this context with this heap
+        scanModules();
     }
     void refresh(){cacheReadable=readCache(cache,history);}
     // Store manual heights in font units so the dividers follow DPI changes.
@@ -254,7 +207,7 @@ struct Desktop {
     }
     void connect(bool join){
         if(join&&!invite[0]){uiError="Paste a code first.";return;}
-        Config cfg{name,broker,ice,ip};
+        Config cfg{name,broker,ice,ip};joining=join;
         std::ofstream(home/"profile.txt")<<name<<'\n'<<broker<<'\n';
         worker.start(cfg,join?std::string(invite):std::string());
         sodium_memzero(invite,sizeof invite);uiError.clear();
@@ -304,14 +257,15 @@ struct Desktop {
             if(ui::MenuItem("Close tunnel",nullptr,false,v.phase!=View::Idle))disconnect(v);
             ui::EndMenu();
         }
+        for(auto& m:features.loaded)if(ui::BeginMenu(m->api().title)){m->api().menu();ui::EndMenu();}   // one per attached module
         if(ui::BeginMenu("View")){
             if(ui::MenuItem("Fullscreen","F11",fullscreen))toggleFullscreen();
             ui::EndMenu();
         }
         if(ui::BeginMenu("Settings")){
             if(ui::MenuItem("Preferences..."))settings=true;
-            if(featureWindow&&SDL_WaitProcess(featureWindow.get(),false,nullptr))featureWindow.reset();
-            if(ui::MenuItem("Features...",nullptr,false,!featureWindow)){
+            if(featureWindow&&SDL_WaitProcess(featureWindow.get(),false,nullptr)){featureWindow.reset();nextScan=0;}
+            if(ui::MenuItem("Features...",nullptr,false,!featureWindow)){   // the launcher installs modules; Crane attaches them
                 auto base=SDL_GetBasePath();
                 fs::path launch=base?crane::path(base):fs::path{};
 #ifdef _WIN32
@@ -348,6 +302,27 @@ struct Desktop {
         ui::SetClipboardText(v.code.c_str());
         copied=Clock::now();
     }
+    // A code shown for copying. ImGui needs a writable buffer even when the field is read-only.
+    static void codeField(const char* id,const std::string& text){
+        std::vector<char> buf(text.begin(),text.end());buf.push_back(0);
+        ui::SetNextItemWidth(-1);
+        ui::InputText(id,buf.data(),buf.size(),ImGuiInputTextFlags_ReadOnly|ImGuiInputTextFlags_AutoSelectAll);
+    }
+    bool pasteInto(char* buf,size_t size,const char* what){
+        const char* clip=ui::GetClipboardText();
+        if(!clip)return false;
+        if(strlen(clip)>=size){uiError=std::string("Clipboard text is too long for ")+what+".";return false;}
+        snprintf(buf,size,"%s",clip);return true;
+    }
+    void sendReply(){
+        if(!replyIn[0]){uiError="Paste the reply code first.";return;}
+        auto result=worker.answer(replyIn);
+        sodium_memzero(replyIn,sizeof replyIn);uiError.clear();
+        try{if(result.wait_for(5s)==std::future_status::ready&&!result.get())uiError="This tunnel is no longer waiting for a reply.";}
+        catch(const std::exception& e){uiError=e.what();}
+    }
+    char replyIn[1024]={};
+    Clock::time_point replyCopied{};
     void identity(const View& v){
         float f=ui::GetFontSize();
         ui::AlignTextToFramePadding();
@@ -357,7 +332,7 @@ struct Desktop {
         ui::InputText("##name",name,sizeof name);
         ui::EndDisabled();
         if(ui::GetContentRegionAvail().x>34*f)ui::SameLine();
-        ui::TextDisabled(*broker?"Internet broker":"Local network");
+        ui::TextDisabled(*broker?"Broker":*ice?"Internet and local network":"Local network only (no STUN server)");
         float x=ui::GetWindowContentRegionMax().x-ui::CalcTextSize("Always on top").x-
                 ui::GetFrameHeight()-ui::GetStyle().ItemInnerSpacing.x;
         if(ui::GetItemRectMax().x+10<x)ui::SameLine(x);
@@ -365,6 +340,13 @@ struct Desktop {
             applyTopmost();
             std::ofstream(home/"always-on-top.txt")<<(topmost?1:0);
         }
+    }
+    // Where this side can be reached, as far as the invitation knows.
+    void reach(const View& v){
+        if(v.via!="direct")return;
+        if(!v.publicAddress.empty())ui::TextDisabled("Public address   %s",v.publicAddress.c_str());
+        else if(*ice)ui::TextDisabled("No public address found. Only the same network can connect.");
+        else ui::TextDisabled("No STUN server set. Only the same network can connect.");
     }
     void connections(const View& v){
         if(v.phase==View::Online){
@@ -376,6 +358,8 @@ struct Desktop {
             return;
         }
         bool canJoin=v.phase==View::Idle;
+        bool hosting=v.phase==View::Starting||v.phase==View::Waiting||v.phase==View::Approval||
+                     (v.phase==View::Connecting&&v.reply.empty()&&!joining);
         bool narrow=ui::GetContentRegionAvail().x<47*ui::GetFontSize();
         ui::PushStyleVar(ImGuiStyleVar_CellPadding,{10,8});
         if(ui::BeginTable("Connection",narrow?1:2,ImGuiTableFlags_Borders|ImGuiTableFlags_Resizable|ImGuiTableFlags_SizingStretchSame)){
@@ -383,58 +367,75 @@ struct Desktop {
             ui::TextUnformatted("Host a tunnel");
             ui::Spacing();
             if(v.phase==View::Waiting){
-                ui::TextDisabled("Your join code");
-                char code[64];snprintf(code,sizeof code,"%s",v.code.c_str());
-                ui::SetNextItemWidth(-1);
-                ui::InputText("##mycode",code,sizeof code,ImGuiInputTextFlags_ReadOnly|ImGuiInputTextFlags_AutoSelectAll);
+                ui::TextDisabled("1. Send this invite code to one person");
+                codeField("##mycode",v.code);
                 if(ui::Button(Clock::now()-copied<2s?"Copied!":"Copy code"))copyCode(v);
                 ui::SameLine();
                 if(ui::Button("Close tunnel"))disconnect(v);
-                if(!v.endpoint.empty())ui::TextDisabled("Local address   %s",v.endpoint.c_str());
-                else ui::TextDisabled("Waiting for a peer via broker");
+                reach(v);
+                if(v.via=="direct"){
+                    ui::Spacing();
+                    ui::TextDisabled("2. Paste the reply code they send back");
+                    ui::SetNextItemWidth(-1);
+                    bool enter=ui::InputTextWithHint("##reply","Reply code",replyIn,sizeof replyIn,
+                                                     ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_Password);
+                    if(ui::Button("Paste##reply"))pasteInto(replyIn,sizeof replyIn,"a reply code");
+                    ui::SameLine();ui::BeginDisabled(!replyIn[0]);
+                    if(ui::Button("Continue")||(enter&&replyIn[0]))sendReply();
+                    ui::EndDisabled();
+                    if(!v.endpoint.empty())ui::TextDisabled("On the same network the reply arrives by itself.");
+                }else ui::TextDisabled("Waiting for a peer via broker");
             } else if(v.phase==View::Approval){
                 ui::TextWrapped("%s wants to connect.",v.peer.c_str());
                 if(ui::Button("Approve"))worker.approve();
                 ui::SameLine();if(ui::Button("Deny"))disconnect(v);
             } else if(v.phase==View::Starting){
-                ui::TextDisabled("Creating an invitation...");
+                ui::TextDisabled(*ice&&!*broker?"Creating an invitation and finding your public address...":"Creating an invitation...");
                 if(ui::Button("Cancel"))disconnect(v);
+            } else if(hosting){
+                ui::TextDisabled("Connecting securely to %s...",v.peer.c_str());
+                if(ui::Button("Cancel##host"))disconnect(v);
             } else {
-                ui::TextDisabled("Your join code");
+                ui::TextDisabled("Your invite code");
                 char empty[1]={};
                 ui::SetNextItemWidth(-1);
                 ui::InputTextWithHint("##unusedcode","Create a private code for one person",empty,sizeof empty,ImGuiInputTextFlags_ReadOnly);
                 ui::BeginDisabled(!canJoin);
-                if(ui::Button("Create code"))connect(false);
+                if(ui::Button("Create code")){joining=false;connect(false);}
                 ui::EndDisabled();
+                if(!*broker)ui::TextDisabled("Works across the internet. Share codes by any chat app.");
             }
             ui::TableNextColumn();
             ui::TextUnformatted("Join a tunnel");
             ui::Spacing();
-            if(v.phase==View::Joining||v.phase==View::Connecting){
-                ui::TextDisabled(v.phase==View::Joining?"Waiting for host approval...":"Connecting securely...");
-                if(!v.endpoint.empty())ui::TextDisabled("Address   %s",v.endpoint.c_str());
+            if(!hosting&&(v.phase==View::Joining||v.phase==View::Connecting)){
+                if(!v.reply.empty()){
+                    ui::TextDisabled("Send this reply code back to %s",v.peer.c_str());
+                    codeField("##myreply",v.reply);
+                    if(ui::Button(Clock::now()-replyCopied<2s?"Copied!":"Copy reply")){
+                        ui::SetClipboardText(v.reply.c_str());replyCopied=Clock::now();
+                    }
+                    ui::SameLine();
+                }else ui::TextDisabled(v.phase==View::Joining?(v.via=="direct"?"Preparing a reply...":"Waiting for host approval..."):"Connecting securely...");
                 if(ui::Button("Cancel connection"))disconnect(v);
+                if(!v.reply.empty())ui::TextDisabled("%s",v.notice.empty()?"Waiting for the host to connect...":v.notice.c_str());
+                reach(v);
             } else {
                 ui::BeginDisabled(!canJoin);
-                ui::TextDisabled("Peer join code");
+                ui::TextDisabled("Invite code");
                 ui::SetNextItemWidth(-1);
                 bool enter=ui::InputTextWithHint("##join","Paste a code here",invite,sizeof invite,ImGuiInputTextFlags_EnterReturnsTrue);
-                if(ui::Button("Paste")){
-                    if(const char* clip=ui::GetClipboardText()){
-                        if(strlen(clip)<sizeof invite)snprintf(invite,sizeof invite,"%s",clip);
-                        else uiError="Clipboard text is too long for an invite.";
-                    }
-                }
+                if(ui::Button("Paste"))pasteInto(invite,sizeof invite,"an invite");
                 ui::SameLine();
                 ui::BeginDisabled(!invite[0]);
-                if(ui::Button("Join")||(enter&&invite[0]))connect(true);
+                if(ui::Button("Join")||(enter&&invite[0])){joining=true;connect(true);}
                 ui::EndDisabled();ui::EndDisabled();
             }
             ui::EndTable();
         }
         ui::PopStyleVar();
     }
+    bool joining=false;   // which column started the current attempt, for the shared Connecting phase
     void job(const View::Job& j,bool incoming,const std::string& receipt){
         ui::PushID(incoming?"in":"out");
         ui::TextUnformatted(incoming?"Receiving":"Sending");
@@ -602,15 +603,20 @@ struct Desktop {
         static fs::path last;
         if(last!=v.received){last=v.received;refresh();}
         cacheTable();
+        drawModules();
         resumePopup(v);
         if(settings){ui::OpenPopup("Settings");settings=false;}
         if(ui::BeginPopupModal("Settings",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
             ui::TextDisabled("Changes apply to the next tunnel.");
             ui::InputText("Display name",name,sizeof name);
-            ui::InputTextWithHint("Bind IPv4","Automatic (LAN only)",ip,sizeof ip);
-            ui::InputTextWithHint("Broker","Empty for LAN or wss://your-server",broker,sizeof broker);
-            ui::InputTextWithHint("ICE server","Optional stun: or turn: URI",ice,sizeof ice,ImGuiInputTextFlags_Password);
-            ui::TextDisabled("The ICE server and bind address stay in memory only.");
+            ui::InputTextWithHint("Bind IPv4","Automatic (same-network listener)",ip,sizeof ip);
+            ui::InputTextWithHint("Broker","Optional wss://your-server. Empty: invite and reply codes",broker,sizeof broker);
+            // TURN URIs can carry a password, so hide the field only when it holds one.
+            bool secret=strchr(ice,'@')!=nullptr;
+            ui::InputTextWithHint("ICE server","Empty: same network only",ice,sizeof ice,secret?ImGuiInputTextFlags_Password:0);
+            ui::SameLine();
+            if(ui::SmallButton("Default"))std::memcpy(ice,DefaultIce,sizeof DefaultIce);
+            ui::TextDisabled("Default: Cloudflare's public STUN server, which only reports your public address.\nNo file data passes through it. For strict firewalls use turn:user:password@host:3478.\nThe ICE server is not saved.");
             if(ui::Button("Done")){
                 std::ofstream(home/"profile.txt")<<name<<'\n'<<broker<<'\n';ui::CloseCurrentPopup();
             }
@@ -618,7 +624,7 @@ struct Desktop {
         }
         if(about){ui::OpenPopup("About Crane");about=false;}
         if(ui::BeginPopupModal("About Crane",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-            ui::TextUnformatted("Crane 0.1   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nLAN invites include your local address.\nFor internet transfers both peers need the same broker.");
+            ui::TextUnformatted("Crane 0.1   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nInvite and reply codes include your local and public addresses.\nThey work across the internet without a server of Crane's:\nthe joiner sends a reply code back to the host.");
             if(ui::Button("Close"))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
@@ -662,8 +668,7 @@ void run(bool smoke){
         SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY|SDL_WINDOW_HIDDEN);
     if(!window)throw std::runtime_error(SDL_GetError());
     SDL_SetWindowMinimumSize(window,650,420);
-    customFrame=SDL_SetWindowHitTest(window,hitTest,nullptr)&&SDL_SetWindowBordered(window,false);
-    if(!customFrame)SDL_SetWindowHitTest(window,nullptr,nullptr);
+    frame.attach(window);
     auto* renderer=SDL_CreateRenderer(window,nullptr);
     if(!renderer)throw std::runtime_error(SDL_GetError());
     SDL_SetRenderVSync(renderer,1);
@@ -682,7 +687,9 @@ void run(bool smoke){
                 ImGui_ImplSDL3_ProcessEvent(&e);
                 if(e.type==SDL_EVENT_QUIT||e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED)exiting=true;
                 if(e.type==SDL_EVENT_DROP_FILE&&e.drop.data)enqueuePath(path(e.drop.data));
+                if(e.type==SDL_EVENT_WINDOW_FOCUS_GAINED)app.nextScan=0;   // back from the launcher: look for changes now
             }
+            app.scanModules();
             auto v=app.worker.get();
             if(exiting&&!app.choosing){
                 if(!(v.in||v.out)||confirm("Exit Crane? Resumable transfers will pause."))break;
@@ -706,8 +713,8 @@ void run(bool smoke){
                             "Custom title bar unavailable");
                     SDL_Point drag{(dragLeft+dragRight)/2,barHeight/2};
                     SDL_Point close{dragRight+10,barHeight/2};
-                    require(hitTest(window,&drag,nullptr)==SDL_HITTEST_DRAGGABLE&&
-                            hitTest(window,&close,nullptr)==SDL_HITTEST_NORMAL,"Invalid caption hit areas");
+                    require(frame.hit(drag)==SDL_HITTEST_DRAGGABLE&&
+                            frame.hit(close)==SDL_HITTEST_NORMAL,"Invalid caption hit areas");
                 }
 #endif
                 break;

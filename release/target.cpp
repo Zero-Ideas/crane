@@ -1,5 +1,6 @@
 #include "target.hpp"
 #include "codec.hpp"
+#include "download.hpp"
 #include <algorithm>
 #include <cstdlib>
 #ifdef _WIN32
@@ -136,24 +137,68 @@ Selection selectTarget(const HostFacts& host, const std::vector<Artifact>& artif
     return {*base, best ? "native " + host.arch + " build" : "universal build"};
 }
 
+namespace {
+// One signed statement of what an archive contains. Paths follow the exact rules extraction enforces, so
+// producer, client and archive reader cannot disagree.
+std::vector<InventoryFile> parseInventory(const tuf::Value& v, const std::string& label) {
+    if (v.kind != tuf::Value::Arr) invalid("inventory must be an array: " + label);
+    std::vector<InventoryFile> out;
+    for (auto& item : v.a) {
+        if (item.kind != tuf::Value::Obj) invalid("inventory entry must be an object: " + label);
+        InventoryFile f;
+        bool havePath = false, haveSum = false, haveLength = false;
+        for (size_t k = 0; k < item.keys.size(); ++k) {
+            auto& key = item.keys[k]; auto& val = item.a[k];
+            if (key == "length") {
+                if (val.kind != tuf::Value::Int || val.i < 0) invalid("inventory length must be a non-negative integer: " + label);
+                f.length = (uint64_t)val.i; haveLength = true;
+            } else {
+                if (val.kind != tuf::Value::Str) invalid("inventory field must be text: " + label);
+                if (key == "path") { f.path = val.s; havePath = true; }
+                else if (key == "sha256") { f.sha256 = val.s; haveSum = true; }
+                else invalid("unknown inventory field " + key);
+            }
+        }
+        if (!havePath || !haveSum || !haveLength) invalid("inventory entry needs path, sha256 and length: " + label);
+        if (f.sha256.size() != 64 || f.sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+            invalid("inventory sha256 must be 64 lower-case hex characters: " + label);
+        if (!f.path.empty() && f.path.back() == '/') invalid("inventory paths name files: " + label);
+        out.push_back(std::move(f));
+    }
+    std::vector<InventoryEntry> check;
+    for (auto& f : out) check.push_back({f.path, f.length, false, false});
+    try { validateInventory(check); } catch (const tuf::Error& e) { invalid(std::string("inventory: ") + e.what()); }
+    return out;
+}
+}
+
 std::vector<Artifact> parseArtifacts(const std::string& jsonText) {
     tuf::Value v;
     try { v = tuf::parse(jsonText); } catch (const tuf::Error& e) { invalid(std::string("artifact list: ") + e.what()); }
     if (v.kind != tuf::Value::Arr || v.a.empty() || v.a.size() > 64) invalid("artifact list must hold 1 to 64 entries");
-    static const char* const allowed[] = {"os", "arch", "min_os", "libc", "min_libc", "file", "entry", "component"};
+    static const char* const allowed[] = {"os", "arch", "min_os", "libc", "min_libc", "file", "entry", "component", "inventory"};
     std::vector<Artifact> out;
     for (auto& item : v.a) {
         if (item.kind != tuf::Value::Obj) invalid("artifact must be an object");
+        auto label = [&] {
+            for (size_t k = 0; k < item.keys.size(); ++k)
+                if (item.keys[k] == "file" && item.a[k].kind == tuf::Value::Str) return item.a[k].s;
+            return std::string();
+        }();
         Artifact a;
         for (size_t k = 0; k < item.keys.size(); ++k) {
             if (std::none_of(std::begin(allowed), std::end(allowed), [&](const char* n) { return item.keys[k] == n; })) invalid("unknown artifact field " + item.keys[k]);
-            if (item.a[k].kind != tuf::Value::Str || item.a[k].s.size() > 512) invalid("artifact field must be short text: " + item.keys[k]);
-            auto& key = item.keys[k]; auto& val = item.a[k].s;
+            auto& key = item.keys[k];
+            if (key == "inventory") { a.inventory = parseInventory(item.a[k], label); continue; }
+            if (item.a[k].kind != tuf::Value::Str || item.a[k].s.size() > 512) invalid("artifact field must be short text: " + key);
+            auto& val = item.a[k].s;
             if (key == "os") a.os = val; else if (key == "arch") a.arch = val; else if (key == "min_os") a.minOs = val;
             else if (key == "libc") a.libc = val; else if (key == "min_libc") a.minLibc = val; else if (key == "file") a.file = val;
             else if (key == "entry") a.entry = val; else a.component = val;
         }
         if (a.os.empty() || a.arch.empty() || a.file.empty()) invalid("artifact needs os, arch and file");
+        if (!a.inventory.empty() && std::none_of(a.inventory.begin(), a.inventory.end(), [&](const InventoryFile& f) { return f.path == a.entry; }))
+            invalid("entry must be one of the inventory paths: " + a.file);
         out.push_back(std::move(a));
     }
     return out;

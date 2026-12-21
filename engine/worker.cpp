@@ -176,6 +176,12 @@ std::future<bool> Worker::close() { return post([](Peer& p) { p.close(); return 
 std::future<bool> Worker::approve() {
     return post([](Peer& p) { if (p.view.phase != View::Approval) return false; p.approve(); return true; });
 }
+std::future<bool> Worker::answer(std::string reply) {
+    return post([reply = std::move(reply)](Peer& p) mutable {
+        if (p.view.phase != View::Waiting) return false;
+        p.answer(reply); sodium_memzero(reply.data(), reply.size()); return true;
+    });
+}
 std::future<bool> Worker::offer(Paths sources) { return post([items = std::move(sources)](Peer& p) { p.offer(items); return true; }); }
 std::future<bool> Worker::accept(ItemsId id, fs::path dest) {
     return post([id = std::move(id), dest = std::move(dest)](Peer& p) {

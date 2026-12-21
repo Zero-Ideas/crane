@@ -67,6 +67,29 @@ static void targets() {
                             R"([{"os":"windows","arch":"x64","file":"a","file":"b"}])", R"([{"os":1,"arch":"x64","file":"a"}])"}) {
         try { parseArtifacts(bad); throw std::runtime_error(std::string("accepted ") + bad); } catch (const SelectException&) {}
     }
+    // an inventory rides in the artifact and must satisfy the same path rules extraction enforces
+    auto hex64 = [](char c) { return std::string(64, c); };
+    auto withInventory = [&](const json& inv, const char* entry = "Crane.exe") {
+        return json::array({{{"os", "windows"}, {"arch", "x64"}, {"file", "a.zip"}, {"entry", entry}, {"inventory", inv}}}).dump();
+    };
+    auto good = parseArtifacts(withInventory(json::array({
+        {{"path", "Crane.exe"}, {"sha256", hex64('a')}, {"length", 3}},
+        {{"path", "docs/readme.txt"}, {"sha256", hex64('b')}, {"length", 0}}}), "Crane.exe"));
+    CHECK(good.size() == 1 && good[0].inventory.size() == 2 && good[0].inventory[0].length == 3 && good[0].inventory[1].path == "docs/readme.txt");
+    auto refusedInventory = [&](const json& inv, const char* entry = "Crane.exe") {
+        try { (void)parseArtifacts(withInventory(inv, entry)); throw std::runtime_error("accepted a bad inventory"); } catch (const SelectException&) {}
+    };
+    refusedInventory(json::array({{{"path", "C:/Crane.exe"}, {"sha256", hex64('a')}, {"length", 3}}}));          // absolute path
+    refusedInventory(json::array({{{"path", "/Crane.exe"}, {"sha256", hex64('a')}, {"length", 3}}}));            // rooted path
+    refusedInventory(json::array({{{"path", "docs\\readme.txt"}, {"sha256", hex64('a')}, {"length", 3}}}));      // backslash
+    refusedInventory(json::array({{{"path", "../Crane.exe"}, {"sha256", hex64('a')}, {"length", 3}}}));          // dot-dot
+    refusedInventory(json::array({{{"path", "CON.exe"}, {"sha256", hex64('a')}, {"length", 3}}}));               // reserved device name
+    refusedInventory(json::array({{{"path", "Crane.exe"}, {"sha256", hex64('a')}, {"length", 3}}, {{"path", "CRANE.exe"}, {"sha256", hex64('b')}, {"length", 1}}}));   // duplicate, case-insensitive
+    refusedInventory(json::array({{{"path", "Crane.exe"}, {"sha256", std::string(64, 'A')}, {"length", 3}}}));   // upper-case hex
+    refusedInventory(json::array({{{"path", "Crane.exe"}, {"sha256", hex64('a')}, {"length", -1}}}));            // negative length
+    refusedInventory(json::array({{{"path", "Crane.exe"}, {"sha256", hex64('a')}}}));                            // missing length
+    refusedInventory(json::array({{{"path", "Crane.exe"}, {"sha256", hex64('a')}, {"length", 3}, {"crc", 1}}})); // unknown field
+    refusedInventory(json::array({{{"path", "Other.exe"}, {"sha256", hex64('a')}, {"length", 3}}}), "Crane.exe"); // entry is not an inventory path
     HostFacts mine = detectHost();
     CHECK(!mine.os.empty() && !mine.arch.empty());
     std::cout << "Target selection OK (host: " << mine.os << " " << mine.arch << " " << mine.osVersion << ")\n";

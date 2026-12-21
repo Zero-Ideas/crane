@@ -47,6 +47,7 @@ public:
     std::vector<SessionId> sessions();
     View view(const SessionId& id);
     void approve(const SessionId& id);
+    void answer(const SessionId& id, const std::string& reply);   // the recipient's reply code
     void close(const SessionId& id);
 
     // Offers the same sources to every listed recipient. Nothing is sent to a recipient until it accepts.

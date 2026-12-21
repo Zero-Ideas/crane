@@ -1,0 +1,198 @@
+name: Release
+# Collects the archives of one completed "Desktop builds" run, signs them when the repository holds the signing
+# certificates, hashes the final bytes, uploads them to a draft release, downloads them again to verify, and only then
+# publishes. The "release" environment carries the required reviewers, so nothing public happens without an approval.
+# Publishing the signed branch pointer is a separate step that still needs the first-party publisher keys.
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Run id of a completed "Desktop builds" run
+        required: true
+      version:
+        description: Version to publish, for example 0.2.0
+        required: true
+      signed:
+        description: Refuse to publish unless the Windows and macOS archives were signed
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The build run passed on every target at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python release.py check-run --run-id "${{ inputs.build_run_id }}" --commit "${{ github.sha }}"
+      - name: Download the tested archives
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+          pattern: Crane-*
+          path: artifacts
+      - name: Collect one readable archive per target
+        run: python release.py collect --run-id "${{ inputs.build_run_id }}" --commit "${{ github.sha }}" --version "${{ inputs.version }}" --from artifacts --to dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  # Each signing job runs only when its certificate is stored as an environment secret. Otherwise its step is
+  # skipped and it reports that nothing was signed, which the publish job refuses when signing was required.
+  sign-windows:
+    needs: collect
+    runs-on: windows-2022
+    outputs:
+      signed: ${{ steps.record.outputs.signed }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Sign the Windows executables
+        id: sign
+        if: env.WINDOWS_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cert = Join-Path $PWD "crane-signing.pfx"
+          [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match "\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe was not found" }
+          try {
+            foreach ($zip in Get-ChildItem dist\Crane-Windows-*.zip) {
+              $work = Join-Path $PWD ("sign-" + $zip.BaseName)
+              Expand-Archive -Path $zip -DestinationPath $work
+              $binaries = @(Get-ChildItem $work -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll" } | ForEach-Object FullName)
+              if ($binaries.Count -gt 0) {
+                & $signtool.FullName sign /fd SHA256 /f $cert /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $binaries
+                if ($LASTEXITCODE) { throw "signtool failed with exit code $LASTEXITCODE" }
+              }
+              Compress-Archive -Path (Join-Path $work "*") -DestinationPath $zip -Force
+              Remove-Item $work -Recurse -Force
+            }
+          } finally { Remove-Item $cert -ErrorAction SilentlyContinue }
+      - name: Record whether signing ran
+        id: record
+        run: |
+          if [ "${{ steps.sign.outcome }}" != "skipped" ]; then echo "signed=true" >> "$GITHUB_OUTPUT"; else echo "signed=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outcome != 'skipped'
+        with:
+          name: dist-windows
+          path: dist/Crane-Windows-*.zip
+          if-no-files-found: error
+
+  sign-macos:
+    needs: collect
+    runs-on: macos-15
+    outputs:
+      signed: ${{ steps.record.outputs.signed }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Sign and notarize the macOS application
+        id: sign
+        if: env.MACOS_CERTIFICATE_BASE64 != ''
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/crane-signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          for archive in dist/Crane-macOS-*.tar.gz; do
+            work="$RUNNER_TEMP/sign-$(basename "$archive" .tar.gz)"
+            mkdir "$work"
+            tar -xzf "$archive" -C "$work"
+            codesign --force --deep --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$work/Crane.app"
+            xcrun notarytool submit "$work/Crane.app" --team-id "$APPLE_TEAM_ID" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$work/Crane.app"
+            tar -czf "$archive" -C "$work" Crane.app
+          done
+          rm -f "$RUNNER_TEMP/certificate.p12"
+      - name: Record whether signing ran
+        id: record
+        run: |
+          if [ "${{ steps.sign.outcome }}" != "skipped" ]; then echo "signed=true" >> "$GITHUB_OUTPUT"; else echo "signed=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outcome != 'skipped'
+        with:
+          name: dist-macos
+          path: dist/Crane-macOS-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [collect, sign-windows, sign-macos]
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Refuse an unsigned release when signing was required
+        if: ${{ inputs.signed && (needs.sign-windows.outputs.signed != 'true' || needs.sign-macos.outputs.signed != 'true') }}
+        run: |
+          echo "::error::Signing was required, but a signing step did not run. Store the certificates as secrets of the release environment, or rerun with signed=false."
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        if: needs.sign-windows.outputs.signed == 'true'
+        with:
+          name: dist-windows
+          path: signed/windows
+      - uses: actions/download-artifact@v4
+        if: needs.sign-macos.outputs.signed == 'true'
+        with:
+          name: dist-macos
+          path: signed/macos
+      - name: Hash the final bytes and check them
+        run: |
+          if [ "${{ needs.sign-windows.outputs.signed }}" = "true" ]; then cp signed/windows/* dist/; fi
+          if [ "${{ needs.sign-macos.outputs.signed }}" = "true" ]; then cp signed/macos/* dist/; fi
+          python release.py hash --run-id "${{ inputs.build_run_id }}" --commit "${{ github.sha }}" --version "${{ inputs.version }}" --to dist
+          python release.py verify dist
+      - name: Create a draft release with the archives and their records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ inputs.version }}" dist/* --draft --title "Crane ${{ inputs.version }}" \
+            --notes "Build run ${{ inputs.build_run_id }} at ${{ github.sha }}. SHA256SUMS and provenance.json list every archive."
+      - name: Verify the uploaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir downloaded
+          gh release download "v${{ inputs.version }}" --dir downloaded
+          python release.py verify downloaded
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "v${{ inputs.version }}" --draft=false

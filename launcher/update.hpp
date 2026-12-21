@@ -20,7 +20,8 @@ struct UpdateResult {
 
 // Order: resolve (verified manifest, platform, revocation) -> upgrade check -> verified staging -> new immutable
 // slot -> health-checked trial -> commit. A failure at any step leaves the installed version exactly as it was.
-// Single-file builds only. Archive extraction arrives with the package installer.
+// Single-file builds install their verified file directly. Archive builds are extracted and installed only when
+// every extracted file matches the signed inventory the manifest carries.
 UpdateResult updateFromRelease(Installation& installation, tuf::Repository& repo, const tuf::Session& session,
                                release::ReleaseReader& reader, release::TargetSource& source, HealthProbe& probe, const UpdateOptions& options);
 }

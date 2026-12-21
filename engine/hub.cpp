@@ -79,6 +79,14 @@ View Hub::view(const SessionId& id) {
 void Hub::approve(const SessionId& id) {
     run([&] { auto* s = find(id); if (s && s->peer->view.phase == View::Approval) s->peer->approve(); return 0; });
 }
+void Hub::answer(const SessionId& id, const std::string& reply) {
+    run([&] {
+        auto* s = find(id);
+        if (!s) throw std::runtime_error("No such session");
+        if (s->peer->view.phase != View::Waiting) throw std::runtime_error("This session is not waiting for a reply");
+        s->peer->answer(reply); return 0;
+    });
+}
 void Hub::close(const SessionId& id) {
     run([&] {
         auto* s = find(id);

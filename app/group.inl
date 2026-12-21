@@ -1,6 +1,7 @@
 bool showGroup=false;
 Uint64 nextGroupPoll=0,groupRequest=0;
 std::map<std::string,bool> chosen;
+std::map<std::string,std::array<char,1024>> groupReplies;   // reply codes typed per waiting recipient
 json groupSessions,groupProgress;
 std::string groupError,groupDelivery;
 json groupCall(const char* cmd,json params=json::object()){
@@ -20,7 +21,7 @@ void groupPanel(){
         if(result.is_object())groupSessions=result["sessions"];
         if(!groupDelivery.empty())groupProgress=groupCall("group-status",{{"delivery",groupDelivery}});
     }
-    ui::TextWrapped("Create a separate code for each recipient. They can join in the main Crane window.");
+    ui::TextWrapped("Create a separate code for each recipient. They join in the main Crane window and send a reply code back. On the same network the reply arrives by itself.");
     if(ui::Button("Create recipient code")){
         groupError.clear();nextGroupPoll=0;
         groupCall("group-host",{{"name",name},{"address",ip},{"broker",broker},{"ice",ice}});
@@ -39,10 +40,24 @@ void groupPanel(){
         if(row.contains("code")){
             ui::SameLine();if(ui::Button("Copy code"))SDL_SetClipboardText(row.at("code").get_ref<const std::string&>().c_str());
         }
+        if(phase=="waiting"&&row.contains("code")){
+            auto& buf=groupReplies[id];
+            ui::SetNextItemWidth(std::max(8*ui::GetFontSize(),ui::GetContentRegionAvail().x-14*ui::GetFontSize()));
+            ui::InputTextWithHint("##reply","Their reply code",buf.data(),buf.size(),ImGuiInputTextFlags_Password);
+            ui::SameLine();
+            if(ui::Button("Paste")){if(auto* clip=SDL_GetClipboardText()){if(strlen(clip)<buf.size())snprintf(buf.data(),buf.size(),"%s",clip);SDL_free(clip);}}
+            ui::SameLine();ui::BeginDisabled(!buf[0]);
+            if(ui::Button("Continue")){
+                groupError.clear();
+                groupCall("group-answer",{{"session",id},{"code",std::string(buf.data())}});
+                sodium_memzero(buf.data(),buf.size());nextGroupPoll=0;
+            }
+            ui::EndDisabled();
+        }
         if(phase=="approval"){
             ui::SameLine();if(ui::Button("Approve"))groupCall("group-approve",{{"session",id},{"confirm",true}});
         }
-        ui::SameLine();if(ui::Button("Disconnect")){groupCall("group-close",{{"session",id}});chosen.erase(id);}
+        ui::SameLine();if(ui::Button("Disconnect")){groupCall("group-close",{{"session",id}});chosen.erase(id);groupReplies.erase(id);}
         if(row.at("error")!="")ui::TextWrapped("%s",row.at("error").get_ref<const std::string&>().c_str());
         ui::PopID();
     }

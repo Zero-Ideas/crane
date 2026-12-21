@@ -624,6 +624,7 @@ void Peer::close(){
     auto last=view.received;view={};view.received=last;
 }
 void Peer::approve(){p->net->approve();}
+void Peer::answer(const std::string& reply){require(p->net!=nullptr,"No tunnel is open");p->net->answer(reply);}
 void Peer::offer(Paths sources){p->offer(std::move(sources));}
 void Peer::accept(fs::path dest){p->accept(std::move(dest));}
 void Peer::resume(bool incoming){p->resume(incoming);}

@@ -8,7 +8,7 @@ a, b = root / "a", root / "b"
 
 
 def run(profile, *args, stdin=None, expect=0):
-    r = subprocess.run([ctl, "--profile", str(profile), "--json", *args], input=stdin, capture_output=True, text=True, timeout=30)
+    r = subprocess.run([ctl, "--profile", str(profile), "--json", "--no-ice", *args], input=stdin, capture_output=True, text=True, timeout=30)   # loopback only: no public STUN lookup
     assert r.returncode == expect, f"{args}: exit {r.returncode}, wanted {expect}\n{r.stdout}\n{r.stderr}"
     return json.loads(r.stdout) if r.stdout.strip() else None
 
@@ -73,6 +73,23 @@ try:
 
     run(a, "close")
     until(a, lambda s: s["phase"] == "idle", "closed")
+    until(b, lambda s: s["phase"] == "idle", "peer closed after first tunnel")
+
+    # The internet path: no same-network listener, so the joiner's reply code goes back to the host by hand.
+    run(a, "host", "--name", "Alice", "--address", "192.0.2.1")   # binding fails: nothing is delivered locally
+    s = until(a, lambda s: s["phase"] == "waiting" and s.get("code"), "direct host waiting")
+    assert s["via"] == "direct" and not s["endpoint"], s
+    run(b, "join", "--name", "Bob", stdin=s["code"] + "\n")
+    reply = until(b, lambda s: s.get("reply"), "reply code")["reply"]
+    r = run(a, "answer", stdin=s["code"] + "\n", expect=1)          # an invite is not a reply
+    assert "invite code" in r["error"]["message"], r
+    run(a, "answer", stdin=reply + "\n")
+    until(a, lambda s: s["phase"] == "approval" and s["peer"] == "Bob", "approval after reply")
+    run(a, "--yes", "approve")
+    until(a, lambda s: s["phase"] == "online", "A online by reply code")
+    until(b, lambda s: s["phase"] == "online" and "reply" not in s, "B online by reply code")
+    run(a, "close")
+    until(a, lambda s: s["phase"] == "idle", "closed")
 
     def group_wait(command, predicate, *args):
         deadline = time.monotonic()+15
@@ -112,6 +129,7 @@ try:
     for pr in procs:
         err = pr.communicate(timeout=20)[1]
         assert code not in err, "join code leaked into engine logs"
+        assert reply not in err, "reply code leaked into engine logs"
     procs = []
     print("cranectl end to end OK")
 finally:

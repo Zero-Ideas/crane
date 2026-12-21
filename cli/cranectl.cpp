@@ -52,14 +52,17 @@ void usage() {
         "usage: cranectl [--profile DIR] [--json] [--yes] [--no-input] <command> [args]\n"
         "  status | jobs [--state S] | job ID | events [--after N] [--wait MS] [--follow]\n"
         "  host [--name N] | join [--name N]   (join code is read from standard input)\n"
+        "  answer   the joiner's reply code, read from standard input, completes a direct invitation\n"
         "  approve | offer PATH... | accept ID [--dest DIR] | decline ID | cancel ID\n"
         "  resume ID accept|discard | close | serve\n"
-        "  group-host [--name N] | group-list | group-approve SESSION | group-close SESSION\n"
+        "  group-host [--name N] | group-list | group-approve SESSION | group-answer SESSION | group-close SESSION\n"
         "  group-offer SESSION[,SESSION...] PATH... | group-status DELIVERY | group-cancel DELIVERY SESSION\n"
         "  --rev N       fail with STALE_REVISION unless the job is still at revision N\n"
-        "  --key K       idempotency key. A retry with the same key returns the first result\n";
+        "  --key K       idempotency key. A retry with the same key returns the first result\n"
+        "  --ice URI     STUN or TURN server for host, group-host and join. --no-ice disables it\n"
+        "  --address IP  IPv4 address for the host's same-network listener\n";
 }
-struct Options { fs::path profile; bool json = false, yes = false, noInput = false; std::string key; std::optional<uint64_t> rev; };
+struct Options { fs::path profile; bool json = false, yes = false, noInput = false; std::string key; std::optional<uint64_t> rev; std::string ice = DefaultIce; };
 }
 
 int main(int argc, char** argv) {
@@ -78,8 +81,10 @@ int main(int argc, char** argv) {
             else if (a == "--profile") o.profile = path(value());
             else if (a == "--key") o.key = value();
             else if (a == "--rev") o.rev = std::stoull(value());
+            else if (a == "--ice") o.ice = value();
+            else if (a == "--no-ice") o.ice.clear();
             else if (a == "--follow") flags["follow"] = "1";
-            else if (a == "--state" || a == "--after" || a == "--wait" || a == "--name" || a == "--dest") flags[a.substr(2)] = value();
+            else if (a == "--state" || a == "--after" || a == "--wait" || a == "--name" || a == "--dest" || a == "--address") flags[a.substr(2)] = value();
             else if (a == "--help" || a == "-h") { usage(); return 0; }
             else args.push_back(a);
         }
@@ -93,7 +98,7 @@ int main(int argc, char** argv) {
     };
     const std::string cmd = args[0];
     try {
-        if (cmd == "serve") {
+        if (cmd == "serve" || cmd == "--login") {   // --login: what a bootstrap passes at sign-in, as for the launcher
             std::signal(SIGINT, onSignal); std::signal(SIGTERM, onSignal);
             rtcInitLogger(RTC_LOG_ERROR, nullptr); rtcPreload();
             fs::create_directories(o.profile);
@@ -112,17 +117,22 @@ int main(int argc, char** argv) {
             command = "events";
             if (flags.count("after")) params["after"] = std::stoll(flags["after"]);
             if (flags.count("wait")) params["wait_ms"] = std::stoll(flags["wait"]);
-        } else if (cmd == "host" || cmd=="group-host") { if (flags.count("name")) params["name"] = flags["name"]; }
+        } else if (cmd == "host" || cmd=="group-host") {
+            if (flags.count("name")) params["name"] = flags["name"];
+            if (flags.count("address")) params["address"] = flags["address"];
+            params["ice"] = o.ice;
+        }
         else if(cmd=="group-list"){}
         else if(cmd=="group-approve"||cmd=="group-close"){need(1);params["session"]=args[1];}
         else if(cmd=="group-status"||cmd=="group-cancel"){
             need(cmd=="group-status"?1:2);params["delivery"]=args[1];
             if(cmd=="group-cancel")params["session"]=args[2];
         }
-        else if (cmd == "join") {
-            if (flags.count("name")) params["name"] = flags["name"];
+        else if (cmd == "join" || cmd == "answer" || cmd == "group-answer") {
+            if (cmd == "group-answer") { need(1); params["session"] = args[1]; }
+            if (cmd == "join") { if (flags.count("name")) params["name"] = flags["name"]; params["ice"] = o.ice; }
             std::string code;
-            if (isatty(fileno(stdin))) std::cerr << "Paste the join code and press Enter: ";
+            if (isatty(fileno(stdin))) std::cerr << (cmd == "join" ? "Paste the join code and press Enter: " : "Paste the reply code and press Enter: ");
             std::getline(std::cin, code);
             while (!code.empty() && (code.back() == '\r' || code.back() == ' ')) code.pop_back();
             params["code"] = code;
