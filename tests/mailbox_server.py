@@ -2,9 +2,12 @@
 
 PUT /v1/<box>/<slot> stores once (409 after), GET ?wait=N waits up to N seconds (404 when absent),
 DELETE /v1/<box> closes the mailbox: later requests get 410. <box> is 64 hex characters, <slot> is offer or answer, 16 KiB at most.
+Rooms (/v1/room/) and doors (/v1/door/, a WebSocket to wait on and POST to knock) follow the Worker too.
 """
 import base64
+import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -14,12 +17,39 @@ from urllib.parse import urlparse, parse_qs
 MAX_BYTES = 16 * 1024
 ROOM_ENTRY_BYTES = 8 * 1024
 ROOM_ENTRIES = 256
+KNOCK_BYTES = 4 * 1024
+
+
+def ws_send(f, data, opcode=2):
+    head = bytes([0x80 | opcode]) + (bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big"))
+    f.write(head + data)
+    f.flush()
+
+
+def ws_read(f):
+    """One frame: (opcode, bytes), or (8, b"") when the connection ended."""
+    head = f.read(2)
+    if len(head) < 2:
+        return 8, b""
+    n = head[1] & 127
+    if n == 126:
+        n = int.from_bytes(f.read(2), "big")
+    elif n == 127:
+        n = int.from_bytes(f.read(8), "big")
+    mask = f.read(4) if head[1] & 128 else b"\0" * 4
+    return head[0] & 15, bytes(b ^ mask[i % 4] for i, b in enumerate(f.read(n)))
+
+
+def ws_accept(key):
+    return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
 
 
 class Store:
     def __init__(self):
         self.boxes = {}
         self.rooms = {}
+        self.doors = {}             # door -> the handler waiting there
+        self.knocks = {}            # id -> answer
         self.changed = threading.Condition()
         self.answer_delay = 0       # seconds before an answer is stored, to let a local reply win
         self.lose_responses = 0     # answers to store and then report as failed
@@ -69,6 +99,58 @@ def make_handler(store):
                 return None
             return parts[2], (parts[3] if len(parts) == 4 else None), parse_qs(url.query)
 
+        def door(self):
+            m = re.fullmatch(r"/v1/door/([0-9a-f]{64})", urlparse(self.path).path)
+            return m and m[1]
+
+        def wait_at_door(self, door):
+            key = self.headers.get("Sec-WebSocket-Key")
+            if not key:
+                return self.reply(405, b"Method not allowed")
+            self.send_response(101)
+            for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", ws_accept(key))):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            with store.changed:
+                store.doors[door] = self
+            try:
+                while True:
+                    kind, data = ws_read(self.rfile)
+                    if kind == 8:
+                        break
+                    if kind == 9:
+                        ws_send(self.wfile, data, 10)
+                    if kind == 2 and len(data) > 16:
+                        with store.changed:
+                            store.knocks[data[:16]] = data[16:]
+                            store.changed.notify_all()
+            except OSError:
+                pass
+            with store.changed:
+                if store.doors.get(door) is self:
+                    del store.doors[door]
+
+        def do_POST(self):
+            door = self.door()
+            if not door:
+                return self.reply(404, b"Not found")
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > KNOCK_BYTES:
+                return self.reply(413, b"Message too large or empty")
+            body, knock = self.rfile.read(length), os.urandom(8).hex().encode()
+            with store.changed:
+                host = store.doors.get(door)
+                if not host:
+                    return self.reply(404, b"Nobody is there")
+                ws_send(host.wfile, knock + body)
+                store.changed.wait_for(lambda: knock in store.knocks, timeout=20)
+                answer = store.knocks.pop(knock, None)
+            if answer is None:
+                return self.reply(504, b"No answer")
+            self.reply(200, answer, "application/octet-stream")
+
         def do_PUT(self):
             if self.path.startswith("/v1/room/"):
                 r = self.room()
@@ -110,6 +192,8 @@ def make_handler(store):
             self.reply(201)
 
         def do_GET(self):
+            if self.door():
+                return self.wait_at_door(self.door())
             if self.path.startswith("/v1/room/"):
                 r = self.room()
                 if not r or r[1]:

@@ -80,7 +80,6 @@ struct Job {
     uint64_t partial=0;
     crypto_hash_sha256_state prefix{};
     crypto_hash_sha256_state hash{};
-    Clock::time_point start;
     void advance(){++index;offset=0;}
     std::string finish(){
         unsigned char d[32];char hex[65];crypto_hash_sha256_final(&hash,d);
@@ -109,9 +108,25 @@ View::Job describe(const std::vector<Entry>& files) {
 }
 void progress(View::Job& v,Job& j,size_t bytes){
     j.offset+=bytes; v.done+=bytes;
-    double sec=std::chrono::duration<double>(Clock::now()-j.start).count();
-    v.speed=(v.done-v.reused)/std::max(0.01,sec);
 }
+// The speed over the last few seconds. Data that didn't have to travel doesn't count.
+struct Meter {
+    struct Sample { Clock::time_point at; uint64_t bytes; };
+    std::deque<Sample> samples;
+    const void* job=nullptr;
+    void measure(View::Job& v,bool active,bool confirmed){
+        if(!active||v.checking||job!=v.items.get()){samples.clear();job=v.items.get();}
+        if(!active||v.checking){v.speed=0;return;}
+        uint64_t all=confirmed?v.confirmed:v.done,bytes=all-std::min(all,v.reused);
+        auto now=Clock::now();
+        if(!samples.empty()&&now-samples.back().at<100ms)return;
+        samples.push_back({now,bytes});
+        while(samples.size()>2&&now-samples[1].at>=3s)samples.pop_front();
+        auto& first=samples.front();
+        double sec=std::chrono::duration<double>(now-first.at).count();
+        v.speed=sec>0&&bytes>first.bytes?(bytes-first.bytes)/sec:0;
+    }
+};
 void markInternet(const fs::path& file) {
 #ifdef _WIN32
     std::ofstream zone(fs::path(file.wstring()+L":Zone.Identifier"),std::ios::binary);
@@ -318,7 +333,7 @@ struct Peer::Impl {
                 std::error_code ec;fs::remove(stage,ec);stage.clear();throw;
             }
         }
-        in.active=true;v.in.pending=false;in.start=Clock::now();
+        in.active=true;v.in.pending=false;
         if(v.in.total>=Big)older=olderCopies(dest,in.files);
         send({{"op","accept"},{"id",in.id},{"progress",v.in.reports},{"older",older.size()}});
         json list=json::array();
@@ -448,7 +463,7 @@ struct Peer::Impl {
                     }
                 }
                 status.reused=status.confirmed=status.done;
-                status.checking=false;j.active=true;j.start=Clock::now();
+                status.checking=false;j.active=true;
                 return;
             }
             status.current=j.index;
@@ -738,7 +753,6 @@ struct Peer::Impl {
             require(v.out.reports && bytes<=v.out.done,"Invalid transfer progress");
             if(bytes<=v.out.confirmed)return;   // said again after a lost connection
             v.out.confirmed=bytes;
-            v.out.speed=(bytes-std::min(bytes,v.out.reused))/std::max(0.01,std::chrono::duration<double>(Clock::now()-out.start).count());
         }else if(op=="accept"||op=="decline"||op=="commit"){
             if(id!=out.id||v.out.resume)return;
             if(op=="accept"){
@@ -758,7 +772,7 @@ struct Peer::Impl {
                     for(auto& f:out.files)sources.push_back({utf8(f.src),int64_t(f.stamp.time_since_epoch().count())});
                     store.save(false,out.ticket,{{"files",json::parse(out.manifest).at("files")},{"sources",sources}});
                 }
-                out.active=true;out.start=Clock::now();v.out.pending=false;
+                out.active=true;v.out.pending=false;
                 v.out.reports=obj.value("progress",false);
                 olderCount=std::min(obj.value("older",size_t(0)),out.files.size());
             } else {
@@ -800,6 +814,7 @@ struct Peer::Impl {
         stage.clear(); v.received=final;v.receivedReceipt=v.in.title;v.notice="Received and verified";
         discard();send({{"op","commit"},{"id",id}});
     }
+    Meter inSpeed,outSpeed;
     void tick(){
         moved=false;
         if(!net)return;
@@ -834,6 +849,7 @@ struct Peer::Impl {
         if(v.in.checking)verifySaved(true);
         if(v.out.checking)verifySaved(false);
         pump();
+        inSpeed.measure(v.in,in.active,false);outSpeed.measure(v.out,out.active,v.out.reports);
     }
 };
 Peer::Peer(fs::path home):p(std::make_unique<Impl>(std::move(home),view)){}

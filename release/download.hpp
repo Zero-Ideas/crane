@@ -25,6 +25,9 @@ public:
     }
 };
 
+// A repository somewhere else: its metadata and its files.
+class Remote : public tuf::Source, public TargetSource {};
+
 struct ChunkMap {
     uint64_t chunkSize = 0;
     std::vector<std::string> sha256;   // one per chunk. Empty means the target is fetched as a single range

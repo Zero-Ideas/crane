@@ -30,6 +30,8 @@ public:
     bool agreed() const { return agreed_; }                    // the other side's Crane speaks this version
     std::chrono::steady_clock::time_point since() const { return since_; }
     void want();                                               // a big transfer is coming: connect now. Harmless to repeat
+    Quic::Stats stats() const { return quic_ ? quic_->stats() : Quic::Stats{}; }
+    static inline std::function<void(const Quic::Stats&)> watchForTest;
     bool fast() const { return quic_ && quic_->ready(); }
 
     bool room() const;                                         // another packet can be taken now

@@ -57,6 +57,7 @@ struct Quic::Impl {
     Description here, there;
     bool gathered = false, iceUp = false, open = false, over = false, stop = false;
     std::string reason;
+    Stats figures;
 
     juice_agent_t* agent = nullptr;
     bool client;
@@ -357,7 +358,9 @@ struct Quic::Impl {
                 if (auto now = stamp(); ngtcp2_conn_get_expiry2(conn) <= now)
                     if (int rc = ngtcp2_conn_handle_expiry(conn, now); rc != 0) throw std::runtime_error(std::string("The fast connection stopped: ") + ngtcp2_strerror(rc));
                 write();
+                ngtcp2_conn_info i{}; ngtcp2_conn_get_conn_info2(conn, &i);
                 std::lock_guard l(m); holding = size_t(end - written);
+                figures = {i.smoothed_rtt / 1e6, i.min_rtt / 1e6, i.cwnd, i.bytes_in_flight, i.pkt_sent, i.pkt_lost};
             }
             if (conn) {                                        // tell the other side, so it doesn't wait for a timeout
                 char packet[MaxPacket]; ngtcp2_ccerr bye; ngtcp2_ccerr_default(&bye);
@@ -400,6 +403,7 @@ Quic::Description Quic::local() const { std::lock_guard l(p->m); return p->here;
 void Quic::setRemote(const Description& d) { p->remote(d); p->wake.notify_one(); }
 bool Quic::ready() const { std::lock_guard l(p->m); return p->open; }
 bool Quic::dead() const { std::lock_guard l(p->m); return p->over; }
+Quic::Stats Quic::stats() const { std::lock_guard l(p->m); return p->figures; }
 std::string Quic::why() const { std::lock_guard l(p->m); return p->reason; }
 size_t Quic::unsent() const { std::lock_guard l(p->m); return p->outboxBytes + p->holding; }
 void Quic::fail(const std::string& why) { std::lock_guard l(p->m); p->end_(why); }

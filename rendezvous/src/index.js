@@ -21,6 +21,15 @@
 //   DELETE /v1/room/<room>/<key>         remove one entry
 //
 // <room> is 64 hex characters, <key> 1 to 64; an entry is at most 8 KiB and a room holds at most 256 entries.
+//
+// Doors let somebody with a package code reach the Crane that shares it, without that Crane asking all day whether
+// anyone is there. It keeps one idle WebSocket open, which sleeps here and uses no time until somebody knocks.
+//
+//   GET    /v1/door/<door>   (WebSocket)  wait at the door. A newer visitor replaces an older one
+//   POST   /v1/door/<door>                knock with a sealed message of at most 4 KiB and wait up to 20 seconds for the
+//                                         sealed answer; 404 when nobody waits there, 504 when no answer came
+//
+// Over the WebSocket each message is 16 hex characters naming the knock, then the sealed bytes, in both directions.
 
 const SLOTS = new Set(["offer", "answer"]);
 const MAX_BYTES = 16 * 1024;
@@ -29,6 +38,9 @@ const MAX_WAIT_S = 25;
 const ROOM_ENTRY_BYTES = 8 * 1024;
 const ROOM_ENTRIES = 256;
 const ROOM_TTL_MAX_S = 24 * 60 * 60;
+const KNOCK_BYTES = 4 * 1024;
+const KNOCK_WAIT_MS = 20 * 1000;
+const KNOCKS_AT_ONCE = 32;
 
 export default {
   async fetch(request, env) {
@@ -42,6 +54,12 @@ export default {
                  (parts.length === 4 && (request.method === "PUT" || request.method === "DELETE"));
       if (!ok) return text(parts.length > 4 ? 404 : 405, "Not found");
       return env.ROOM.get(env.ROOM.idFromName(parts[2])).fetch(request);
+    }
+    if (parts[0] === "v1" && parts[1] === "door") {
+      if (parts.length !== 3 || !/^[0-9a-f]{64}$/.test(parts[2])) return text(404, "Not found");
+      const waiting = request.method === "GET" && (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
+      if (!waiting && request.method !== "POST") return text(405, "Method not allowed");
+      return env.DOOR.get(env.DOOR.idFromName(parts[2])).fetch(request);
     }
     if (parts[0] !== "v1" || !/^[0-9a-f]{64}$/.test(parts[1] || "")) return text(404, "Not found");
     if (parts.length === 3 && !SLOTS.has(parts[2])) return text(404, "Unknown slot");
@@ -157,6 +175,60 @@ export class Room {
     for (const v of left.values()) if (next === null || v.until < next) next = v.until;
     if (next !== null) await this.state.storage.setAlarm(next);
   }
+}
+
+export class Door {
+  constructor(state) {
+    this.state = state;
+    this.knocks = new Map(); // id -> resolve
+  }
+
+  async fetch(request) {
+    if (request.method === "GET") {
+      const [theirs, ours] = Object.values(new WebSocketPair());
+      for (const old of this.state.getWebSockets()) close(old, 4000, "Replaced");
+      this.state.acceptWebSocket(ours); // hibernates: an idle door costs nothing
+      return new Response(null, { status: 101, webSocket: theirs });
+    }
+    const length = Number(request.headers.get("content-length") || "0");
+    if (length > KNOCK_BYTES) return text(413, "Message too large");
+    const body = new Uint8Array(await request.arrayBuffer());
+    if (body.length === 0 || body.length > KNOCK_BYTES) return text(413, "Message too large or empty");
+    const host = this.state.getWebSockets().find((s) => s.readyState === WebSocket.OPEN);
+    if (!host) return text(404, "Nobody is there");
+    if (this.knocks.size >= KNOCKS_AT_ONCE) return text(503, "Busy");
+    const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const message = new Uint8Array(16 + body.length);
+    message.set(new TextEncoder().encode(id));
+    message.set(body, 16);
+    const answer = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), KNOCK_WAIT_MS);
+      this.knocks.set(id, (bytes) => { clearTimeout(timer); resolve(bytes); });
+      try { host.send(message); } catch { clearTimeout(timer); resolve(null); }
+    });
+    this.knocks.delete(id);
+    if (!answer) return text(504, "No answer");
+    return new Response(answer, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
+  }
+
+  webSocketMessage(socket, message) {
+    if (typeof message === "string" || message.byteLength <= 16 || message.byteLength > 16 + KNOCK_BYTES) return;
+    const bytes = new Uint8Array(message);
+    const answer = this.knocks.get(new TextDecoder().decode(bytes.subarray(0, 16)));
+    if (answer) answer(bytes.slice(16));
+  }
+
+  webSocketClose(socket, code) {
+    close(socket, 1000, "");
+  }
+
+  webSocketError(socket) {
+    close(socket, 1011, "");
+  }
+}
+
+function close(socket, code, why) {
+  try { socket.close(code, why); } catch { /* it is gone already */ }
 }
 
 function base64(bytes) {

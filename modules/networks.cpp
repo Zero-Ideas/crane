@@ -455,6 +455,12 @@ struct Networks final:module::Feature {
             for(auto& e:module::callFeature({"list"}))if(e.contains("source")&&e["source"].is_object())
                 list.push_back({{"publisher",e["publisher"]},{"package",e["package"]},{"branch",e["branch"]},
                     {"title",e["page"].is_object()?e["page"].value("title",""):""}});
+            // What this person published themselves doesn't need installing here first.
+            try{for(auto& e:module::callFeature({"published"})){
+                std::string id=e["package"];bool have=false;
+                for(auto& x:list)have|=x["package"]==id&&x["branch"]==e["branch"];
+                if(!have)list.push_back({{"publisher",id.substr(0,id.find('.'))},{"package",id},{"branch",e["branch"]},{"title",e["name"]}});
+            }}catch(const std::exception&){}
             return list;
         }
         if(cmd=="network-package-review"||cmd=="network-package-install"){
@@ -765,6 +771,14 @@ struct Networks final:module::Feature {
                             if(e["page"].is_object())extra["title"]=e["page"].value("title","");
                             break;
                         }
+                    // A folder on this computer is no use to anyone else: their Crane reads it through a package code.
+                    if(!extra.contains("location")||!isRemote(extra["location"])){
+                        auto shared=module::callFeature({"share",a.at(3),a.at(4)});
+                        if(!extra.contains("root")||extra["root"]==shared["root"]){
+                            extra["location"]="crane:"+shared["code"].get<std::string>();extra["root"]=shared["root"];
+                            for(auto& e:module::callFeature({"published"}))if(e["package"]==a.at(3)&&!extra.contains("title"))extra["title"]=e["name"];
+                        }
+                    }
                 }catch(const std::exception&){}
                 apply(rep,owner.bind({a.at(2),a.at(3),"public",{a.at(4)},{},false},now,extra));
             }
@@ -1540,7 +1554,7 @@ struct Networks final:module::Feature {
             if(owner){
                 ui::SeparatorText("Share a package from your library");
                 if(library.empty()){
-                    note("Packages you've installed with the Packages tab can be shared here.");
+                    note("Packages you've published with Studio or installed with the Packages tab can be shared here. Members get the ones you published straight from this computer, while Crane is open.");
                     ui::BeginDisabled(runner.busy());if(ui::SmallButton("Look in my library"))runner.send({"network-library"});ui::EndDisabled();
                 }else{
                     ui::SetNextItemWidth(14*em);ui::InputTextWithHint("##cat","Category (Games, Tools...)",categoryBuf,sizeof categoryBuf);

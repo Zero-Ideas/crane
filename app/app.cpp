@@ -323,7 +323,7 @@ struct Desktop {
             ui::EndMenu();
         }
         if(ui::BeginMenu("Help")){
-            if(ui::MenuItem("About Crane"))about=true;
+            if(ui::MenuItem("About Crane " CRANE_VERSION))about=true;
             ui::EndMenu();
         }
         ui::EndMenuBar();
@@ -509,7 +509,9 @@ struct Desktop {
             snprintf(progress,sizeof progress,"%.1f%%   %s",fraction*100,
                 j.checking?"Checking saved files":j.verifying && bytes==j.total?"Verifying":incoming?"Received":"Sent");
             ui::ProgressBar(fraction,{-1,0},progress);
-            ui::TextWrapped("%s / %s    %s/s",sizeText(bytes).c_str(),sizeText(j.total).c_str(),sizeText((uint64_t)j.speed).c_str());
+            std::string pace=j.speed>=1?sizeText((uint64_t)j.speed)+"/s":j.checking||bytes==j.total?"":
+                j.reused?(incoming?"Using parts already on this device":"Skipping parts already on the other device"):"Waiting for data";
+            ui::TextWrapped("%s / %s    %s",sizeText(bytes).c_str(),sizeText(j.total).c_str(),pace.c_str());
             ui::TextWrapped("%s",(*j.items)[j.current].path.c_str());
         }
         if(j.pending&&ui::GetContentRegionAvail().x>17*ui::GetFontSize())ui::SameLine();
@@ -697,7 +699,7 @@ struct Desktop {
         }
         if(about){ui::OpenPopup("About Crane");about=false;}
         if(ui::BeginPopupModal("About Crane",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-            ui::TextUnformatted("Crane 0.1   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nShort codes are swapped through Crane's meeting point, which only\never sees encrypted connection details, never your files.\nIf it can't be reached, Crane falls back to long codes and a reply code.");
+            ui::TextUnformatted("Crane " CRANE_VERSION "   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nShort codes are swapped through Crane's meeting point, which only\never sees encrypted connection details, never your files.\nIf it can't be reached, Crane falls back to long codes and a reply code.");
             if(ui::Button("Close"))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
@@ -819,6 +821,17 @@ int main(int argc,char** argv){
         rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();run(smoke);
         if(restartRequested){   // after the engine and its profile endpoint have shut down
             std::vector<const char*> args;
+            // Through the launcher when there is one: it starts the newest Crane. After an update that is another file
+            // than this one, and restarting this one would leave the old version running.
+            auto launcher=managedLauncher.empty()?std::string():utf8(fs::absolute(managedLauncher)),profile=utf8(managedProfile);
+            std::error_code gone;
+            if(!launcher.empty()&&fs::is_regular_file(managedLauncher,gone)){
+                args.push_back(launcher.c_str());
+                if(!profile.empty()){args.push_back("--profile");args.push_back(profile.c_str());}
+                args.push_back(nullptr);
+                if(auto* p=SDL_CreateProcess(args.data(),false)){SDL_DestroyProcess(p);rtcCleanup();SDL_Quit();return result;}
+                args.clear();
+            }
             for(auto& a:launchArgs)args.push_back(a.c_str());
             std::string self;   // the absolute path of this executable: never resolved through PATH
 #ifdef _WIN32

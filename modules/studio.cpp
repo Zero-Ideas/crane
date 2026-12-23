@@ -376,7 +376,7 @@ struct Studio final:module::Feature {
                 if(!replaced)saved.push_back(result);
                 openProject(result);runner.status.clear();
                 notice=cmd=="studio-save"?"Draft saved.":"Published "+str(result,"name")+" "+str(result,"published")+
-                    ". Install it from the Packages tab. It's on this PC only for now, so other people can't download it yet.";
+                    ". To let other people install it, press \"Share with a code\" next to it on the Packages tab.";
                 return finish();
             }
             if(cmd=="preview")preview=result;

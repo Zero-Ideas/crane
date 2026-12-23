@@ -21,6 +21,26 @@ std::string meetingPoint();
 void roomPut(const std::string& base,const std::string& room,const std::string& key,const std::string& data,int ttlSeconds);
 std::map<std::string,std::string> roomList(const std::string& base,const std::string& room);
 void roomDelete(const std::string& base,const std::string& room,const std::string& key);
+// Knocks at a door and waits for the answer: the status (0 when the meeting point can't be reached) and what came back.
+std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message);
+
+// Waits at a door for knocks, on its own thread: one idle WebSocket. Each message names a knock in its first 16
+// characters, and so must the answer.
+class Doorway {
+public:
+    Doorway(std::string base,std::string door);
+    ~Doorway();
+    Doorway(const Doorway&)=delete;
+    Doorway& operator=(const Doorway&)=delete;
+    bool open();                          // waiting there now
+    bool closed();                        // it could not connect, or was cut off, for good
+    std::optional<std::string> next();
+    void send(std::string message);
+private:
+    struct State;
+    std::shared_ptr<State> state;
+    std::thread thread;
+};
 
 class Mailbox {
 public:

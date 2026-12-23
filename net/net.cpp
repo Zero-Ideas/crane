@@ -656,6 +656,7 @@ struct Tunnel::Impl {
         else {
             code=trimmed(code);
             require(!code.empty(),"Paste a join code");
+            require(!code.starts_with("pkg-"),"That is a package code. Enter it on the Packages tab");
             if(unsigned char raw[16];code.find('#')==std::string::npos&&parseUuid(code,raw)){
                 direct=true;v.via="direct";joinByCode(raw);
                 sodium_memzero(raw,16);

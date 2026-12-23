@@ -1,8 +1,14 @@
 #include "mailbox.hpp"
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <sys/select.h>
+#endif
 #include <curl/curl.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <stdexcept>
 #include <sodium.h>
 #include "json.hpp"
@@ -152,4 +158,87 @@ void roomDelete(const std::string& base,const std::string& room,const std::strin
     std::atomic<bool> never{false};
     request("DELETE",base+"/v1/room/"+room+"/"+key,nullptr,10,never);
 }
+std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message){
+    std::atomic<bool> never{false};
+    auto r=request("POST",base+"/v1/door/"+door,&message,35,never);
+    return {r.status,std::move(r.body)};
+}
+
+struct Doorway::State {
+    std::mutex m;
+    bool open=false,closed=false;
+    std::deque<std::string> in,out;
+    std::atomic<bool> cancel{false};
+    void run(const std::string& url){
+        static const auto init=curl_global_init(CURL_GLOBAL_DEFAULT);(void)init;
+        std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> c(curl_easy_init(),curl_easy_cleanup);
+        if(!c)return;
+        curl_easy_setopt(c.get(),CURLOPT_URL,url.c_str());
+        curl_easy_setopt(c.get(),CURLOPT_PROTOCOLS_STR,url.starts_with("ws://127.0.0.1:")||url.starts_with("ws://localhost:")?"ws,wss":"wss");
+        curl_easy_setopt(c.get(),CURLOPT_CONNECT_ONLY,2L);
+        curl_easy_setopt(c.get(),CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(c.get(),CURLOPT_CONNECTTIMEOUT,10L);
+        curl_easy_setopt(c.get(),CURLOPT_TIMEOUT,20L);
+        curl_easy_setopt(c.get(),CURLOPT_USERAGENT,"Crane/1");
+        curl_easy_setopt(c.get(),CURLOPT_NOSIGNAL,1L);
+        curl_easy_setopt(c.get(),CURLOPT_NOPROGRESS,0L);
+        curl_easy_setopt(c.get(),CURLOPT_XFERINFOFUNCTION,stopIfCancelled);
+        curl_easy_setopt(c.get(),CURLOPT_XFERINFODATA,&cancel);
+        if(curl_easy_perform(c.get())!=CURLE_OK)return;
+        curl_socket_t s=CURL_SOCKET_BAD;
+        if(curl_easy_getinfo(c.get(),CURLINFO_ACTIVESOCKET,&s)!=CURLE_OK||s==CURL_SOCKET_BAD)return;
+        {std::lock_guard l(m);open=true;}
+        using Clock=std::chrono::steady_clock;
+        auto heard=Clock::now(),pinged=heard;
+        std::string message;char buf[8192];
+        while(!cancel){
+            for(;;){
+                size_t n=0;const curl_ws_frame* f=nullptr;
+                auto rc=curl_ws_recv(c.get(),buf,sizeof buf,&n,&f);
+                if(rc==CURLE_AGAIN)break;
+                if(rc!=CURLE_OK||!f||(f->flags&CURLWS_CLOSE))return;
+                heard=Clock::now();
+                if(!(f->flags&(CURLWS_BINARY|CURLWS_CONT)))continue;
+                if(message.size()+n>65536)return;
+                message.append(buf,n);
+                if(f->bytesleft||(f->flags&CURLWS_CONT))continue;
+                std::lock_guard l(m);
+                if(in.size()<64)in.push_back(std::move(message));
+                message.clear();
+            }
+            std::string next;
+            {std::lock_guard l(m);if(!out.empty()){next=std::move(out.front());out.pop_front();}}
+            auto now=Clock::now();
+            bool ping=next.empty()&&now-pinged>std::chrono::seconds(30);   // also keeps routers from forgetting the connection
+            if(ping)pinged=now;
+            for(size_t at=0;ping||at<next.size();ping=false){
+                size_t n=0;
+                auto rc=curl_ws_send(c.get(),next.data()+at,next.size()-at,&n,0,ping?CURLWS_PING:CURLWS_BINARY);
+                at+=n;
+                if(rc==CURLE_AGAIN&&!cancel&&Clock::now()-now<std::chrono::seconds(10)){std::this_thread::sleep_for(std::chrono::milliseconds(5));continue;}
+                if(rc!=CURLE_OK)return;
+            }
+            if(now-heard>std::chrono::seconds(75))return;            // the computer slept, or changed networks
+            if(!next.empty())continue;
+            fd_set ready;FD_ZERO(&ready);FD_SET(s,&ready);timeval wait{0,50000};
+            select(int(s)+1,&ready,nullptr,nullptr,&wait);
+        }
+        size_t n=0;curl_ws_send(c.get(),"",0,&n,0,CURLWS_CLOSE);     // so the next person is told at once
+    }
+};
+Doorway::Doorway(std::string base,std::string door):state(std::make_shared<State>()){
+    thread=std::thread([s=state,url="ws"+base.substr(4)+"/v1/door/"+door]{   // http becomes ws, https wss
+        s->run(url);
+        std::lock_guard l(s->m);s->open=false;s->closed=true;
+    });
+}
+Doorway::~Doorway(){state->cancel=true;thread.join();}
+bool Doorway::open(){std::lock_guard l(state->m);return state->open;}
+bool Doorway::closed(){std::lock_guard l(state->m);return state->closed;}
+std::optional<std::string> Doorway::next(){
+    std::lock_guard l(state->m);
+    if(state->in.empty())return std::nullopt;
+    auto r=std::move(state->in.front());state->in.pop_front();return r;
+}
+void Doorway::send(std::string message){std::lock_guard l(state->m);state->out.push_back(std::move(message));}
 }

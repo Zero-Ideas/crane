@@ -19,6 +19,7 @@ extern std::string (*routeForTest)(std::string sdp);
 class Quic {
 public:
     using Frame = std::shared_ptr<const std::string>;
+    struct Stats { double rttMs = 0, minRttMs = 0; uint64_t window = 0, inFlight = 0, packets = 0, lost = 0; };
     struct Description { std::string sdp, certificate; };
     static constexpr size_t MaxFrame = 70000;
     static inline std::atomic<bool> bbr{true};                 // the benchmark compares with CUBIC
@@ -37,6 +38,7 @@ public:
     bool ready() const;                                        // frames can be sent
     bool dead() const;                                         // it failed or closed, for good
     std::string why() const;
+    Stats stats() const;
     void send(Frame);
     size_t unsent() const;                                     // bytes accepted by send() that haven't left yet
     std::vector<std::string> take(size_t bytes);               // arrived frames, about this much at most

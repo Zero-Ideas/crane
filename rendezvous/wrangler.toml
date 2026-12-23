@@ -13,6 +13,10 @@ class_name = "Mailbox"
 name = "ROOM"
 class_name = "Room"
 
+[[durable_objects.bindings]]
+name = "DOOR"
+class_name = "Door"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Mailbox"]
@@ -20,6 +24,10 @@ new_sqlite_classes = ["Mailbox"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["Room"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Door"]
 
 [observability]
 enabled = false

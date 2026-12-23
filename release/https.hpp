@@ -2,7 +2,7 @@
 #include "download.hpp"
 #include <memory>
 namespace crane::release {
-class Https final : public tuf::Source, public TargetSource {
+class Https final : public Remote {
     std::string base;
     bool github=false;
     struct Connections;                       // kept open between requests

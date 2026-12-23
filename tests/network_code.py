@@ -3,7 +3,7 @@
 Alice creates a network with only a name, invites Bob with a code, lets him in, and Bob becomes a member. A used code
 is refused, a large history arrives in parts, a turned-away joiner is told so, and a cancelled code finds nothing.
 """
-import json, os, platform, subprocess, sys, tempfile, zipfile
+import json, os, platform, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -150,6 +150,36 @@ args = ["--help"]
         assert offer["version"] == "1.0.0", offer
         assert run("network-package-install", net, "studio", "studio.atlas", offer["approval"], user="bob")["status"] == "Installed"
         assert [p for p in run("network-packages", net, user="bob") if p["package"] == "studio.atlas"][0]["installed"]
+
+        # What Alice only published with Studio reaches Bob straight from her computer: no folder, code or key typed.
+        album = base / "album"
+        album.mkdir()
+        (album / "one.bin").write_bytes(os.urandom(3 << 20))
+        osname = {"Windows": "windows", "Darwin": "macos"}.get(platform.system(), "linux")
+        cpu = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+        mine = run("studio-publish", json.dumps({"name": "Album", "publisher": "Alice", "version": "1.0.0", "kind": "archive",
+                   "builds": [{"os": osname, "arch": cpu, "source": str(album)}]}))
+        listed = [p for p in run("network-library") if p["package"] == mine["id"]]
+        assert len(listed) == 1 and listed[0]["title"] == "Album", listed
+        run("network-bind", net, listed[0]["publisher"], mine["id"], listed[0]["branch"], "Photos")
+        run("network-export", net, base / "update3.json")
+        run("network-sync", net, base / "update3.json", user="bob")
+        entry = [p for p in run("network-packages", net, user="bob") if p["package"] == mine["id"]][0]
+        assert (entry["title"], entry["category"], entry["available"]) == ("Album", "Photos", True), entry
+        assert "Nobody is sharing" in run("network-package-review", net, "alice", mine["id"], user="bob", fail=True)
+        sharing = subprocess.Popen([exe, "--profile", base/"alice", "share-serve", "60"], env=env, stdout=subprocess.DEVNULL)
+        try:
+            until = time.time() + 20
+            while not server.store.doors:
+                assert time.time() < until, "Alice never started sharing"
+                time.sleep(0.1)
+            offer = run("network-package-review", net, "alice", mine["id"], user="bob")
+            to = base / "bobs album"
+            assert run("network-package-install", net, "alice", mine["id"], offer["approval"], to, user="bob")["status"] == "Installed"
+            assert (to / "versions/1.0.0/one.bin").read_bytes() == (album / "one.bin").read_bytes()
+        finally:
+            sharing.kill()
+            sharing.wait()
 
         # The same code again: refused.
         out = run("network-redeem", code, user="carol", fail=True)

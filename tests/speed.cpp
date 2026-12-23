@@ -2,7 +2,10 @@
 //   crane_speed MB                          two real Crane workers on this computer: loop, disk and hashing
 //   crane_speed MB RTT_MS LOSS MBIT [FILES] [tunnel|cubic|again]   the same through a simulated line with delay, loss (lost packets
 //      per 10,000) and a speed limit. FILES splits the data. "tunnel" turns QUIC off, "cubic" gives it the usual pacing,
-//      "again" sends everything a second time with one byte changed
+//      "again" sends everything a second time with one byte changed.
+//   LINE_JITTER=ms adds uneven delay, LINE_STALL=seconds,ms stops the line that long that often, as Wi-Fi does.
+//   LINE_SLOW=seconds,ms,mbit makes the line that slow for that long that often; LINE_BURST=seconds,ms,percent loses packets likewise.
+//   LINE_TRACE=1 prints what QUIC is doing twice a second
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -18,6 +21,9 @@
 #include <iostream>
 #include <sstream>
 #include <queue>
+#include <cmath>
+#include <cstring>
+#include <cstdlib>
 using namespace crane;
 
 
@@ -30,6 +36,12 @@ static void await(const std::function<bool()>& ok, const char* what, int limit =
 // all connections share one delay, one loss rate and one speed limit per direction.
 struct Line {
     int delayUs, loss, mbit;
+    struct Trouble {                                           // "every so many seconds, for so many ms, this much"
+        double every = 0; int ms = 0, amount = 0;
+        explicit Trouble(const char* name) { if (auto* e = std::getenv(name)) sscanf(e, "%lf,%d,%d", &every, &ms, &amount); }
+        bool on(double t) const { return every > 0 && t > every && std::fmod(t, every) * 1000 < ms; }
+    } slow{"LINE_SLOW"}, burst{"LINE_BURST"};
+    double stallEvery = 0; int stallMs = 0, jitterMs = 0;
     std::atomic<bool> stop{false};
     std::atomic<int> dropped{0};
     std::mutex m;
@@ -47,12 +59,17 @@ struct Line {
         socklen_t n = sizeof at; getsockname(p.s, (sockaddr*)&at, &n); p.mine = ntohs(at.sin_port);
         return ports.emplace(real, p).first->second;
     }
-    Line(int rtt, int lossRate, int megabits) : delayUs(rtt * 500), loss(lossRate), mbit(megabits), thread([this] { run(); }) {}
+    Line(int rtt, int lossRate, int megabits) : delayUs(rtt * 500), loss(lossRate), mbit(megabits) {
+        if (auto* e = std::getenv("LINE_JITTER")) jitterMs = std::atoi(e);
+        if (auto* e = std::getenv("LINE_STALL")) { stallEvery = std::atof(e); if (auto* c = std::strchr(e, ',')) stallMs = std::atoi(c + 1); }
+        thread = std::thread([this] { run(); });
+    }
     void run() {
         struct Packet { Clock::time_point due; intptr_t from; uint16_t to; std::string bytes; };
         std::deque<Packet> line;
-        Clock::time_point free = Clock::now();
+        Clock::time_point free = Clock::now(), nextStall = Clock::now() + std::chrono::milliseconds(int(stallEvery * 1000)), stalledUntil{}, last{};
         char buf[2048];
+        auto began = Clock::now();
         while (!stop) {
             bool idle = true;
             std::vector<Port> all;
@@ -67,12 +84,18 @@ struct Line {
                     idle = false;
                     if (loss && (int)randombytes_uniform(10000) < loss) continue;
                     auto now = Clock::now();
+                    double t = std::chrono::duration<double>(now - began).count();
+                    if (burst.on(t) && (int)randombytes_uniform(100) < burst.amount) continue;
                     if (n > 200) {                             // the limit is on data. Both directions share this counter, acknowledgements skip it
                         free = std::max(free, now);
                         if (free - now > 60ms) { ++dropped; continue; }
-                        free += std::chrono::nanoseconds(n * 8000 / mbit);
+                        free += std::chrono::nanoseconds(n * 8000 / (slow.on(t) ? slow.amount : mbit));
                     }
-                    line.push_back({(n > 200 ? free : now) + std::chrono::microseconds(delayUs), standIn(ntohs(src.sin_port)).s, p.real, std::string(buf, n)});
+                    if (stallMs && now > nextStall) { stalledUntil = now + std::chrono::milliseconds(stallMs); nextStall = now + std::chrono::milliseconds(int(stallEvery * 1000)); }
+                    auto due = std::max((n > 200 ? free : now) + std::chrono::microseconds(delayUs), stalledUntil);
+                    if (jitterMs) due += std::chrono::microseconds(randombytes_uniform(jitterMs * 1000));
+                    due = last = std::max(due, last);          // late, never out of order
+                    line.push_back({due, standIn(ntohs(src.sin_port)).s, p.real, std::string(buf, n)});
                 }
             while (!line.empty() && line.front().due <= Clock::now()) {
                 sockaddr_in to{}; to.sin_family = AF_INET; to.sin_addr.s_addr = htonl(INADDR_LOOPBACK); to.sin_port = htons(line.front().to);
@@ -118,6 +141,12 @@ int main(int argc, char** argv) {
         std::optional<Line> line;
         if (argc > 4) { line.emplace(num(2, 0), num(3, 0), num(4, 1000)); route = &*line; routeForTest = through; }
         if (argc > 6) { if (std::string(argv[6]) == "cubic") Quic::bbr = false; else if (std::string(argv[6]) == "tunnel") Bulk::allowed = false; }
+        if (std::getenv("LINE_TRACE")) Bulk::watchForTest = [last = Clock::now(), before = Quic::Stats{}](const Quic::Stats& q) mutable {
+            if (Clock::now() - last < 500ms) return;
+            printf("  %6.1f MB/s sent  rtt %5.1f (min %5.1f) ms  window %6.0f KB  in flight %6.0f KB  lost %llu\n", (q.packets - before.packets) * 1400 / 1e6 / seconds(last), q.rttMs, q.minRttMs,
+                   q.window / 1e3, q.inFlight / 1e3, (unsigned long long)(q.lost - before.lost));
+            last = Clock::now(); before = q;
+        };
         auto base = fs::temp_directory_path() / ("crane-speed-" + std::to_string(randombytes_random()));
         fs::create_directories(base / "send");
         struct Clean { fs::path p; ~Clean() { std::error_code e; fs::remove_all(p, e); } } clean{base};

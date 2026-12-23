@@ -79,7 +79,9 @@ os.environ["VCPKG_ROOT"] = str(ports)
 if not vcpkg.exists():
     run(ports / ("bootstrap-vcpkg.bat" if windows else "bootstrap-vcpkg.sh"), "-disableMetrics")
 sdl = "sdl3[core,x11,wayland,dbus]" if system == "Linux" else "sdl3"
-run(vcpkg, "install", *(f"{name}:{triplet}" for name in ("libdatachannel", "libsodium", "sqlite3", "zlib", "openssl", "curl[core,ssl]", "ngtcp2[openssl]", sdl)))
+ours = f"--overlay-ports={Path('ports').resolve().as_posix()}"   # our patched ngtcp2
+run(vcpkg, "install", ours, "--recurse", *(f"{name}:{triplet}" for name in ("libdatachannel", "libsodium", "sqlite3", "zlib", "openssl", "curl[core,ssl,websockets]", "ngtcp2[openssl]", sdl)))
+run(vcpkg, "upgrade", "--no-dry-run", ours, f"ngtcp2:{triplet}")   # an older checkout has it unpatched
 
 build = Path("build/desktop")
 flags = ["-A", "ARM64" if arch == "arm64" else "x64"] if windows else []

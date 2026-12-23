@@ -1,0 +1,101 @@
+diff --git a/lib/ngtcp2_bbr.c b/lib/ngtcp2_bbr.c
+index 99512f3..5237c29 100644
+--- a/lib/ngtcp2_bbr.c
++++ b/lib/ngtcp2_bbr.c
+@@ -66,6 +66,10 @@
+ 
+ #define NGTCP2_BBR_MAX_BDP (10 * (1ULL << 30))
+ 
++/* Crane: how soon to look for lost bandwidth again, at first and at most */
++#define NGTCP2_BBR_REGAIN_WAIT_MIN (500 * NGTCP2_MILLISECONDS)
++#define NGTCP2_BBR_REGAIN_WAIT_MAX (2 * NGTCP2_SECONDS)
++
+ static void bbr_on_init(ngtcp2_cc_bbr *bbr, ngtcp2_conn_stat *cstat,
+                         ngtcp2_tstamp initial_ts);
+ 
+@@ -358,6 +362,10 @@ static void bbr_on_init(ngtcp2_cc_bbr *bbr, ngtcp2_conn_stat *cstat,
+   bbr->bdp = 0;
+   bbr->drain_start_round = 0;
+ 
++  bbr->best_bw = 0;
++  bbr->regain_stamp = initial_ts;
++  bbr->regain_wait = NGTCP2_BBR_REGAIN_WAIT_MIN;
++
+   bbr->undo_state = NGTCP2_BBR_STATE_NONE;
+   bbr->undo_bw_shortterm = 0;
+   bbr->undo_inflight_shortterm = 0;
+@@ -486,6 +494,50 @@ static void bbr_update_on_ack(ngtcp2_cc_bbr *bbr, ngtcp2_conn_stat *cstat,
+   bbr_update_control_parameters(bbr, cstat, ack);
+ }
+ 
++/* Crane: a short disturbance (Wi-Fi interference, a burst of loss) leaves the
++   model far below what the path carries, and ProbeBW needs many cycles of 2-3
++   seconds to climb back. While the bandwidth is well below the best recent one,
++   run Startup again. Each try lowers the remembered bandwidth and waits longer,
++   so a path that has really become slower is soon left alone. */
++static void bbr_regain_bw(ngtcp2_cc_bbr *bbr, ngtcp2_tstamp ts) {
++  if (!bbr->full_bw_reached) {
++    return;
++  }
++
++  bbr->best_bw = ngtcp2_max(bbr->best_bw, bbr->max_bw);
++
++  if (bbr->bw >= bbr->best_bw / 10 * 7) {
++    bbr->regain_stamp = ts;
++    bbr->regain_wait = NGTCP2_BBR_REGAIN_WAIT_MIN;
++
++    return;
++  }
++
++  if ((bbr->state != NGTCP2_BBR_STATE_PROBE_BW_DOWN &&
++       bbr->state != NGTCP2_BBR_STATE_PROBE_BW_CRUISE) ||
++      ts < bbr->regain_stamp + bbr->regain_wait) {
++    return;
++  }
++
++  bbr->regain_stamp = ts;
++  bbr->regain_wait =
++    ngtcp2_min(bbr->regain_wait * 2, NGTCP2_BBR_REGAIN_WAIT_MAX);
++  bbr->best_bw -= bbr->best_bw / 8;
++
++  bbr_reset_congestion_signals(bbr);
++  bbr_reset_shortterm_model(bbr);
++  bbr_reset_full_bw(bbr);
++
++  bbr->inflight_longterm = UINT64_MAX;
++  bbr->prev_probe_too_high = 0;
++  bbr->prev_probe_precautionary = 0;
++  bbr->is_bw_probe_sample = 0;
++  bbr->ack_phase = NGTCP2_BBR_ACK_PHASE_ACKS_INIT;
++  bbr->full_bw_reached = 0;
++
++  bbr_enter_startup(bbr);
++}
++
+ static void bbr_update_model_and_state(ngtcp2_cc_bbr *bbr,
+                                        ngtcp2_conn_stat *cstat,
+                                        const ngtcp2_cc_ack *ack,
+@@ -501,6 +553,7 @@ static void bbr_update_model_and_state(ngtcp2_cc_bbr *bbr,
+   bbr_check_probe_rtt(bbr, cstat, ts);
+   bbr_advance_latest_delivery_signals(bbr, cstat);
+   bbr_bound_bw_for_model(bbr);
++  bbr_regain_bw(bbr, ts);
+ }
+ 
+ static void bbr_update_control_parameters(ngtcp2_cc_bbr *bbr,
+diff --git a/lib/ngtcp2_bbr.h b/lib/ngtcp2_bbr.h
+index 09dacf8..40dbf64 100644
+--- a/lib/ngtcp2_bbr.h
++++ b/lib/ngtcp2_bbr.h
+@@ -142,6 +142,11 @@ typedef struct ngtcp2_cc_bbr {
+   int in_loss_recovery;
+   int prev_probe_too_high;
+   int prev_probe_precautionary;
++
++  /* Crane: the best recent bandwidth, to get back to after trouble */
++  uint64_t best_bw;
++  ngtcp2_tstamp regain_stamp;
++  ngtcp2_duration regain_wait;
+ } ngtcp2_cc_bbr;
+ 
+ void ngtcp2_cc_bbr_init(ngtcp2_cc_bbr *bbr, ngtcp2_log *log,

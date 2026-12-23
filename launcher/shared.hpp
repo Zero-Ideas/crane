@@ -54,7 +54,18 @@ struct Lease {
         try{lock->lock();}catch(const tuf::Error&){throw std::runtime_error(capability+" is busy or unavailable. Retry after the current operation finishes.");}
     }
 };
-// A signed repository named on the command line: a local folder or an https:// or github: location, pinned to a
+// Opens "crane:<package code>" locations. Set by the Packages module, the only one that can.
+inline std::unique_ptr<release::Remote> (*openCode)(const std::string& code)=nullptr;
+static bool isCode(const std::string& where){return where.starts_with("crane:");}
+static bool isRemote(const std::string& where){
+    return where.starts_with("https://")||where.starts_with("github:")||where.starts_with("http://127.0.0.1:")||isCode(where);
+}
+static std::unique_ptr<release::Remote> openRemote(const std::string& where){
+    if(!isCode(where))return std::make_unique<release::Https>(where);
+    check(openCode,"Package codes need the Packages module");
+    return openCode(where.substr(6));
+}
+// A signed repository named on the command line: a local folder, an https:// or github: location, or a package code, pinned to a
 // root the user provisioned out of band. Members are declared in the order they are built.
 struct Opened {
     std::string location;
@@ -64,7 +75,7 @@ struct Opened {
     fs::path directory;
     release::DirSource local;
     release::DirTargets blobs;
-    std::unique_ptr<release::Https> remote;
+    std::unique_ptr<release::Remote> remote;
     tuf::Source& metadata;
     release::TargetSource& targets;
     std::unique_ptr<tuf::Repository> repo;
@@ -74,10 +85,10 @@ struct Opened {
         :Opened(where,tuf::Anchor{read(anchorFile)},trust){}
     Opened(const std::string& where,tuf::Anchor trusted,const fs::path& trust)
         :location(where),anchor(std::move(trusted)),root(tuf::identityOf(anchor)),
-         online(where.starts_with("https://")||where.starts_with("github:")||where.starts_with("http://127.0.0.1:")),
+         online(isRemote(where)),
          directory(online?fs::path{}:fs::absolute(fs::u8path(where))),
          local(directory/"metadata"),blobs(directory/"targets"),
-         remote(online?std::make_unique<release::Https>(where):nullptr),
+         remote(online?openRemote(where):nullptr),
          metadata(remote?static_cast<tuf::Source&>(*remote):local),
          targets(remote?static_cast<release::TargetSource&>(*remote):blobs),
          repo(release::openRepository({release::Domain::Test,trust,anchor,{}},metadata)),

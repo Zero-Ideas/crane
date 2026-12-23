@@ -112,6 +112,7 @@ size_t Bulk::tick(const Deliver& ordered, const Deliver& notes) {
             say_({{"op", "fast"}, {"id", 1}, {"k", attempt_}, {"sdp", d.sdp}, {"cert", d.certificate}});
         }
         if (quic_->ready() && dropForTest > 0) { --dropForTest; quic_->fail("Dropped for a test"); }
+        if (watchForTest && host_) watchForTest(quic_->stats());
         bool over = quic_->dead();                             // asked first: what arrived before the end still counts
         for (auto& f : quic_->take(over ? SIZE_MAX : PerTick)) {
             ++arrived;
