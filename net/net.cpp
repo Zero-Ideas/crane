@@ -787,6 +787,7 @@ void FastTimer::set(bool want){
     if(want==on)return;
     on=want;
 #ifdef _WIN32
+    if(offForTest)return;
     if(on)timeBeginPeriod(1);else timeEndPeriod(1);
 #endif
 }

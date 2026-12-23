@@ -7,41 +7,61 @@ using json = nlohmann::json;
 namespace {
 constexpr size_t MainBuffer = 256 * 1024, FastBuffer = 8 * 1024 * 1024, PerTick = 12 * 1024 * 1024;
 constexpr size_t EarlyLimit = Bulk::WindowBytes * 2;
-constexpr int Attempts = 3;                                    // per tunnel
+constexpr int OldAttempts = 3;                                 // all that Crane up to 0.1.8 accepts per tunnel
+constexpr auto Patience = std::chrono::seconds(40), Settled = std::chrono::seconds(60), Active = std::chrono::seconds(15), Pause = std::chrono::seconds(3);
 }
 
 void Bulk::start(int mainChannel, std::string ice, bool host, Say say) {
     reset();
     main_ = mainChannel; ice_ = std::move(ice); host_ = host; say_ = std::move(say);
     since_ = std::chrono::steady_clock::now();
-    say_({{"op", "hello"}, {"id", 1}, {"v", Version}});
+    say_({{"op", "hello"}, {"id", 1}, {"v", Version}, {"again", true}});
 }
 void Bulk::reset() {
     quic_.reset(); unacknowledged_.clear(); early_.clear();
-    main_ = -1; attempt_ = 0;
-    agreed_ = wanted_ = described_ = dropped_ = wasFast_ = false; cursor_ = 0;
+    main_ = -1; attempt_ = failures_ = 0; opened_ = fastSince_ = retry_ = moved_ = broke_ = {};
+    agreed_ = again_ = wanted_ = described_ = dropped_ = wasFast_ = false; cursor_ = 0;
     next_ = expected_ = acknowledged_ = 0; earlyBytes_ = 0;
 }
 // The host always makes the first move, so two people sending at once still share one connection.
 void Bulk::want() {
-    if (!allowed || !agreed_ || quic_ || wanted_) return;
-    if (host_) return open();
-    wanted_ = true;
-    say_({{"op", "fast-want"}, {"id", 1}});
+    if (!allowed || !agreed_ || wanted_) return;
+    wanted_ = true; moved_ = std::chrono::steady_clock::now();
+    if (host_) keepFast(); else say_({{"op", "fast-want"}, {"id", 1}});
+}
+void Bulk::keepFast() {
+    auto now = std::chrono::steady_clock::now();
+    if (quic_) {
+        if (fast()) { if (fastSince_ == Time{}) fastSince_ = now; }
+        else if (now - opened_ > Patience) lose();             // the other side never got there
+        return;
+    }
+    if (host_ && wanted_ && allowed && now >= retry_ && now - moved_ < Active) open();
 }
 void Bulk::open() {
-    if (quic_ || attempt_ >= Attempts) return;
-    ++attempt_; described_ = false;
-    try { quic_ = std::make_unique<Quic>(ice_, true); } catch (const std::exception&) { quic_.reset(); }   // the tunnel carries the files
+    if (quic_ || (!again_ && attempt_ >= OldAttempts)) return;
+    ++attempt_; described_ = false; opened_ = std::chrono::steady_clock::now(); fastSince_ = {};
+    try { quic_ = std::make_unique<Quic>(ice_, true); } catch (const std::exception&) { lose(false); }   // the tunnel carries the files
 }
-void Bulk::lose() {
-    quic_.reset(); wanted_ = false;
+void Bulk::lose(bool tell) {
+    auto now = std::chrono::steady_clock::now();
+    if (fastSince_ != Time{} && now - fastSince_ > Settled) failures_ = 0;   // it worked for a good while
+    retry_ = now + std::chrono::seconds(failures_ ? std::min(120, 2 << std::min(2 * failures_ - 2, 6)) : 0);   // 0, 2, 8, 32, 120 s
+    ++failures_; fastSince_ = {};
+    if (wasFast_ && again_) broke_ = now;
+    quic_.reset();
+    if (tell && again_) say_({{"op", "fast-lost"}, {"id", 1}, {"k", attempt_}});   // or they would wait for a timeout
     if (!std::exchange(wasFast_, false)) return;
     cursor_ = 0;
     acknowledged_ = UINT64_MAX; dropped_ = true;
 }
 
-bool Bulk::roomNow() const { return agreed_ && (fast() ? quic_->unsent() < FastBuffer : rtcGetBufferedAmount(main_) < (int)MainBuffer); }
+bool Bulk::roomNow() const {
+    if (!agreed_) return false;
+    if (fast()) return quic_->unsent() < FastBuffer;
+    // Right after a break the tunnel is kept free for connecting again. Full of data, it would hold that up for seconds.
+    return std::chrono::steady_clock::now() - broke_ > Pause && rtcGetBufferedAmount(main_) < (int)MainBuffer;
+}
 bool Bulk::room() const { return cursor_ == unacknowledged_.size() && roomNow(); }
 void Bulk::flush() {
     if (fast() != wasFast_) { wasFast_ = !wasFast_; cursor_ = 0; }   // the receiver skips what it already has
@@ -53,6 +73,7 @@ void Bulk::send(std::string packet) {
     frame[0] = 'S';
     std::memcpy(frame.data() + 1, &next_, 8);
     frame += packet;
+    moved_ = std::chrono::steady_clock::now();
     unacknowledged_.push_back({next_++, std::make_shared<const std::string>(std::move(frame))});
     flush();
 }
@@ -62,6 +83,7 @@ bool Bulk::handle(const json& m) {
     auto op = m.value("op", "");
     if (op == "hello") {
         require(m.at("v").get<int>() == Version, "The other person has a different version of Crane. Update both to the newest one.");
+        again_ = m.value("again", false);
         agreed_ = true; return true;
     }
     if (op == "got") {
@@ -70,14 +92,15 @@ bool Bulk::handle(const json& m) {
         while (!unacknowledged_.empty() && unacknowledged_.front().number < n) { unacknowledged_.pop_front(); if (cursor_) --cursor_; }
         return true;
     }
-    if (op == "fast-want") { require(host_, "Unexpected request"); if (allowed) open(); return true; }
+    if (op == "fast-want") { require(host_, "Unexpected request"); want(); return true; }
+    if (op == "fast-lost") { if (quic_ && m.at("k").get<int>() == attempt_) lose(false); return true; }
     if (op != "fast") return false;
     require(!ticking_, "Unexpected connection details");       // these belong on the tunnel itself
     Quic::Description d{m.at("sdp").get<std::string>(), m.at("cert").get<std::string>()};
     int k = m.at("k").get<int>();
     try {
         if (host_) { if (quic_ && k == attempt_) quic_->setRemote(d); }
-        else if (k > attempt_ && k <= Attempts && allowed) { if (quic_) lose(); attempt_ = k; described_ = false; quic_ = std::make_unique<Quic>(ice_, false, d); }
+        else if (k > attempt_ && allowed) { if (quic_) lose(false); attempt_ = k; described_ = false; opened_ = std::chrono::steady_clock::now(); quic_ = std::make_unique<Quic>(ice_, false, d); }
     } catch (const std::exception&) { quic_.reset(); }
     return true;
 }
@@ -85,6 +108,7 @@ bool Bulk::handle(const json& m) {
 void Bulk::receiveNumbered(const std::string& frame, const Deliver& deliver) {
     require(frame.size() > 9, "Empty numbered packet");
     uint64_t n; std::memcpy(&n, frame.data() + 1, 8);
+    moved_ = std::chrono::steady_clock::now();
     if (n < expected_ || early_.contains(n)) return;           // sent twice because the connection dropped
     if (n != expected_) {
         earlyBytes_ += frame.size();
@@ -121,6 +145,7 @@ size_t Bulk::tick(const Deliver& ordered, const Deliver& notes) {
         }
         if (over) lose();
     }
+    keepFast();
     flush();
     if (acknowledged_ == UINT64_MAX || expected_ - acknowledged_ >= 32 || (expected_ != acknowledged_ && !arrived)) {
         acknowledged_ = expected_;

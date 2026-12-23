@@ -5,6 +5,7 @@
 //      "again" sends everything a second time with one byte changed.
 //   LINE_JITTER=ms adds uneven delay, LINE_STALL=seconds,ms stops the line that long that often, as Wi-Fi does.
 //   LINE_SLOW=seconds,ms,mbit makes the line that slow for that long that often; LINE_BURST=seconds,ms,percent loses packets likewise.
+//   LINE_HIDDEN=1 gives Crane only the coarse timers Windows 11 leaves a minimized or covered window.
 //   LINE_TRACE=1 prints what QUIC is doing twice a second
 #ifdef _WIN32
 #include <winsock2.h>
@@ -16,6 +17,7 @@
 #endif
 #include "worker.hpp"
 #include "bulk.hpp"
+#include "share.hpp"
 #include <rtc/rtc.h>
 #include <fstream>
 #include <iostream>
@@ -44,6 +46,7 @@ struct Line {
     double stallEvery = 0; int stallMs = 0, jitterMs = 0;
     std::atomic<bool> stop{false};
     std::atomic<int> dropped{0};
+    std::atomic<uint64_t> large{0}, largeBytes{0}, small{0};
     std::mutex m;
     struct Port { intptr_t s; uint16_t real, mine; };
     std::map<uint16_t, Port> ports;
@@ -82,6 +85,7 @@ struct Line {
                     auto n = recvfrom(p.s, buf, sizeof buf, 0, (sockaddr*)&src, &sl);
                     if (n <= 0) continue;
                     idle = false;
+                    if (n > 600) { ++large; largeBytes += n; } else ++small;
                     if (loss && (int)randombytes_uniform(10000) < loss) continue;
                     auto now = Clock::now();
                     double t = std::chrono::duration<double>(now - began).count();
@@ -131,9 +135,15 @@ int main(int argc, char** argv) {
     if (check) { static char a[][8] = {"", "24", "20", "20", "400", "40"}; for (auto& x : a) plan.push_back(x); argc = 6; argv = plan.data(); }
     auto num = [&](int i, int d) { return argc > i ? std::atoi(argv[i]) : d; };
 #ifdef _WIN32
-    _putenv_s("CRANE_LOOPBACK_ONLY", "1"); _putenv_s("CRANE_RENDEZVOUS", "off");
+    _putenv_s("CRANE_LOOPBACK_ONLY", "1"); if (argc < 7 || !std::string(argv[6]).starts_with("share")) _putenv_s("CRANE_RENDEZVOUS", "off");
 #else
-    setenv("CRANE_LOOPBACK_ONLY", "1", 1); setenv("CRANE_RENDEZVOUS", "off", 1);
+    setenv("CRANE_LOOPBACK_ONLY", "1", 1); if (argc < 7 || !std::string(argv[6]).starts_with("share")) setenv("CRANE_RENDEZVOUS", "off", 1);
+#endif
+#ifdef _WIN32
+    if (std::getenv("LINE_HIDDEN")) {
+        FastTimer::offForTest = true;
+        auto t = Clock::now(); for (int i = 0; i < 20; ++i) std::this_thread::sleep_for(1ms); printf("a 1 ms wait takes %.1f ms\n", seconds(t) * 50);
+    }
 #endif
     try {
         rtcInitLogger(RTC_LOG_NONE, nullptr); rtcPreload();
@@ -147,6 +157,40 @@ int main(int argc, char** argv) {
                    q.window / 1e3, q.inFlight / 1e3, (unsigned long long)(q.lost - before.lost));
             last = Clock::now(); before = q;
         };
+        // "share": one long file from a ShareHost to a ShareGuest, as friends' files and packages travel. The fast connection
+        // breaks once after five seconds and has to come back by itself. Needs CRANE_RENDEZVOUS, see tests/share_speed.py.
+        if (argc > 6 && std::string(argv[6]).starts_with("share")) {
+            auto code = newPackageCode(std::string(64, 'a'));
+            std::string block(1 << 20, 0); randombytes_buf(block.data(), block.size());
+            uint64_t size = uint64_t(mb) << 20;
+            ShareHost host;
+            host.set({{code, nlohmann::json::object(), [&](const std::string&, uint64_t at, uint64_t n) -> std::optional<std::string> {
+                if (at >= size) return std::string();
+                std::string out(size_t(std::min(n, size - at)), 0);
+                for (size_t i = 0; i < out.size();) { auto o = size_t((at + i) & (block.size() - 1)), k = std::min(out.size() - i, block.size() - o); std::memcpy(out.data() + i, block.data() + o, k); i += k; }
+                return out;
+            }, 0}});
+            await([&] { return host.status(code).ready; }, "not shared");
+            std::atomic<bool> stop{false};
+            ShareGuest guest(code, &stop);
+            auto t = Clock::now(), mark = t; uint64_t got = 0, before = 0, last = 0; bool broke = std::string(argv[6]) != "share-break"; double lastSpeed = 0;
+            try {
+                guest.read("f/0", {{0, size, {}}}, 256 << 10, [&](size_t, uint64_t at, std::string b) {
+                    require(at == got && std::memcmp(b.data(), block.data() + (at & (block.size() - 1)), b.size()) == 0, "wrong bytes");
+                    got += b.size();
+                    if (!broke && seconds(t) > 5) { broke = true; ++Bulk::dropForTest; }
+                    if (seconds(mark) >= 1) {
+                        lastSpeed = (got - before) / 1048576.0 / seconds(mark);
+                        auto l = line->large.exchange(0), lb = line->largeBytes.exchange(0), sm = line->small.exchange(0);
+                        printf("  %4.1f s %6.1f MB/s   %4.0f bytes a packet, %.2f small ones each\n", seconds(t), lastSpeed, l ? double(lb) / l : 0, l ? double(sm) / l : 0); fflush(stdout);
+                        before = got; mark = Clock::now(); last = got;
+                    }
+                    if (seconds(t) > 12) { stop = true; throw std::runtime_error("enough"); }
+                });
+            } catch (const std::exception& e) { require(stop, e.what()); }
+            printf("%.1f MB/s overall, %.1f at the end\n", got / 1048576.0 / seconds(t), lastSpeed);
+            return 0;
+        }
         auto base = fs::temp_directory_path() / ("crane-speed-" + std::to_string(randombytes_random()));
         fs::create_directories(base / "send");
         struct Clean { fs::path p; ~Clean() { std::error_code e; fs::remove_all(p, e); } } clean{base};

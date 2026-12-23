@@ -96,5 +96,5 @@ public:
     bool tick();
 };
 // While one exists, short waits are short: Windows otherwise rounds a 1 ms wait up to about 15 ms.
-class FastTimer { bool on=false; public: void set(bool want); ~FastTimer(){set(false);} };
+class FastTimer { bool on=false; public: static inline bool offForTest=false; void set(bool want); ~FastTimer(){set(false);} };
 }
