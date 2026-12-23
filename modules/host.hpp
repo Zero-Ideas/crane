@@ -51,7 +51,7 @@ inline std::string ownerOf(const std::string& cmd){
     if(cmd.starts_with("network-"))return "networks";
     for(auto s:{"github-export","publish-native","validate","build","publish","test","preview","init","promote","withdraw","studio-projects","studio-save","studio-remove","studio-publish"})
         if(cmd==s)return "studio";
-    for(auto s:{"refresh-subscriptions","unsubscribe","list","launch","verify","uninstall","activate","review","subscribe","install","updates","published","shortcuts","share","unshare","reshare","unreshare","shares","share-serve","review-code"})
+    for(auto s:{"refresh-subscriptions","unsubscribe","list","launch","verify","uninstall","activate","review","subscribe","install","updates","published","shortcuts","share","unshare","newest","follow","repair","reshare","unreshare","shares","share-serve","review-code"})
         if(cmd==s)return "packages";
     return {};
 }

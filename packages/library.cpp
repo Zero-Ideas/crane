@@ -122,9 +122,11 @@ BranchPointer readPointer(tuf::Repository& repo, const tuf::Session& session, re
     return {doc["revision"], doc.value("version", ""), doc.value("release", ""), doc.value("previous", ""), doc.value("withdrawn", "")};
 }
 
-std::vector<Update> Library::updates(tuf::Repository& repo, const tuf::Session& session, release::TargetSource& source, const PackageStore& store) {
+std::vector<Update> Library::updates(tuf::Repository& repo, const tuf::Session& session, release::TargetSource& source, const PackageStore& store,
+                                     const std::string& package, const std::string& branch) {
     std::vector<Update> out;
     for (auto& s : subs_) {
+        if (!package.empty() && (s.package != package || s.branch != branch)) continue;
         auto pointer = readPointer(repo, session, source, s.package, s.branch);
         if (pointer.revision < s.lastRevision)
             throw Error(Err::BadVersion, "the branch for " + s.package + " went back to revision " + std::to_string(pointer.revision) + " after " + std::to_string(s.lastRevision) + " was seen", s.package, pointer.revision);
@@ -165,6 +167,41 @@ void downloadUpdate(const Update& u,tuf::Repository& repo,const tuf::Session& se
     release::reportLog("Downloaded " + u.subscription.package + " " + u.available + "; install it from the library");
 }
 
+namespace {
+Payload payloadOf(const Fetched& f, const fs::path& file) {
+    Payload payload;
+    payload.file = file; payload.fileName = f.resolved.artifact.file; payload.digest = f.resolved.build.sha256;
+    auto custom = tuf::parse(f.resolved.build.custom.empty() ? "{}" : f.resolved.build.custom);
+    auto* inv = custom.get("inventory");
+    if (!inv || inv->kind != tuf::Value::Arr) throw Error(Err::Malformed, "the build carries no signed inventory");
+    for (auto& i : inv->a) {
+        auto* path = i.get("path"); auto* size = i.get("size"); auto* sum = i.get("sha256");
+        if (!path || !size || !sum || path->kind != tuf::Value::Str || size->kind != tuf::Value::Int || sum->kind != tuf::Value::Str) throw Error(Err::Malformed, "bad inventory entry");
+        payload.inventory.push_back({path->s, (uint64_t)size->i, sum->s});
+    }
+    payload.entry = !f.resolved.artifact.entry.empty() ? f.resolved.artifact.entry : f.pkg.entry;
+    return payload;
+}
+}
+
+RepairReport repairRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader, release::TargetSource& source,
+                           const PackageId& id, const fs::path& staging, bool replaceEdits) {
+    auto r = store.receipt(id);
+    if (!r) throw Error(Err::Storage, "not installed");
+    if (store.liveLeases(id) > 0) throw Error(Err::Storage, "Close the application first");
+    auto f = fetchRelease(repo, session, reader, source, id.package, r->version);
+    if (f.pkg.publisher != id.publisher || f.resolved.build.sha256 != r->digest) throw Error(Err::Repository, "this is not the version that is installed", id.package);
+    release::reportTotal((uint64_t)f.resolved.build.length);
+    release::reportLog("Getting a clean copy of " + id.package + " " + r->version + " (" + release::byteText((uint64_t)f.resolved.build.length) + ")");
+    release::Stager stager(repo, source, staging);
+    auto staged = stager.stage(f.resolved.build);
+    auto report = store.repair(id, f.pkg, payloadOf(f, staged.file), replaceEdits);
+    stager.discard(f.resolved.build);
+    for (auto& p : report.restored) release::reportLog("Put back " + p);
+    for (auto& p : report.setAside) release::reportLog("Moved away " + p);
+    return report;
+}
+
 Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader, release::TargetSource& source,
                           const std::string& package, const std::string& branch, const std::string& version, const fs::path& staging, bool allowDowngrade, const std::string& approvedReview, const fs::path& folder, const fs::path& keep) {
     auto f = fetchRelease(repo, session, reader, source, package, version);
@@ -177,17 +214,7 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
     release::Stager stager(repo, source, staging);
     auto staged = stager.stage(f.resolved.build);
     release::reportLog("Downloaded and verified " + f.resolved.artifact.file);
-    Payload payload;
-    payload.file = staged.file; payload.fileName = f.resolved.artifact.file; payload.digest = f.resolved.build.sha256;
-    auto custom = tuf::parse(f.resolved.build.custom.empty() ? "{}" : f.resolved.build.custom);
-    auto* inv = custom.get("inventory");
-    if (!inv || inv->kind != tuf::Value::Arr) throw Error(Err::Malformed, "the build carries no signed inventory");
-    for (auto& i : inv->a) {
-        auto* path = i.get("path"); auto* size = i.get("size"); auto* sum = i.get("sha256");
-        if (!path || !size || !sum || path->kind != tuf::Value::Str || size->kind != tuf::Value::Int || sum->kind != tuf::Value::Str) throw Error(Err::Malformed, "bad inventory entry");
-        payload.inventory.push_back({path->s, (uint64_t)size->i, sum->s});
-    }
-    payload.entry = !f.resolved.artifact.entry.empty() ? f.resolved.artifact.entry : f.pkg.entry;
+    auto payload = payloadOf(f, staged.file);
     uint64_t unpacked = 0;
     for (auto& i : payload.inventory) unpacked += i.size;
     release::reportInstallTotal(unpacked ? unpacked : (uint64_t)f.resolved.build.length);

@@ -383,9 +383,9 @@ struct Packages final:module::Feature {
             return {{"served",true}};
         }
         Lease lease(home,"packages");
-        if(cmd!="install"&&cmd!="activate"&&cmd!="updates"&&cmd!="refresh-subscriptions"&&cmd!="reshare")return attempt(a);
+        if(cmd!="install"&&cmd!="activate"&&cmd!="updates"&&cmd!="refresh-subscriptions"&&cmd!="reshare"&&cmd!="repair")return attempt(a);
         auto what=cmd=="install"&&a.size()>3?"Installing "+a[3]:cmd=="activate"&&a.size()>3?"Applying the update to "+a[3]:
-                  cmd=="reshare"&&a.size()>3?"Getting "+a[3]+" ready to share":
+                  cmd=="repair"&&a.size()>3?"Fixing "+a[3]:cmd=="reshare"&&a.size()>3?"Getting "+a[3]+" ready to share":
                   std::string("Checking subscriptions");
         release::Progress local;
         auto* p=release::current?release::current:&local;
@@ -403,6 +403,17 @@ struct Packages final:module::Feature {
             if(pr.value("id","")==l.value("default",""))for(auto& x:pr.value("args",json::array()))t.args.push_back(x);
         return t;
     }
+    // Where an installed package came from: {"location", "root"}, or null when that wasn't kept.
+    static json sourceOf(const packages::PackageStore& apps,const packages::PackageId& k){
+        try{auto j=json::parse(read(apps.slotPath(k)/"source.json",1<<20));if(j.at("location").is_string()&&j.at("root").is_object())return j;}catch(const std::exception&){}
+        return nullptr;
+    }
+    // The root to check it against, as the file other commands ask for.
+    fs::path anchorOf(const json& source,const std::string& root) const {
+        auto text=source.at("root").dump();check(tuf::identityOf({text})==root,"Unexpected publisher");
+        auto file=home/"codes"/(root+".root.json");save(file,source.at("root"));return file;
+    }
+    static json namesOf(const std::vector<std::string>& all){json out=json::array();for(size_t i=0;i<all.size()&&i<200;++i)out.push_back(all[i]);return out;}
     json execute(const Args& a){
         Params p{a};
         auto cmd=a[0];
@@ -411,14 +422,18 @@ struct Packages final:module::Feature {
             auto sources=home/"sources";
             if(fs::exists(sources))for(auto& d:fs::directory_iterator(sources)){
                 if(d.is_symlink()||!d.is_directory())continue;
+                auto root=d.path().filename().string();
                 try{
-                    auto source=json::parse(read(d.path()/"source.json"));
                     auto anchor=d.path()/"root.json";
-                    check(tuf::identityOf({read(anchor)})==d.path().filename().string(),"Pinned root changed");
-                    packages::Library library(home/"subscriptions"/(d.path().filename().string()+".json"));
-                    bool automatic=false;
-                    for(auto& s:library.list())automatic|=s.policy=="auto";
-                    if(automatic)for(auto& row:attempt({"updates",source.at("location"),utf8(anchor)}))reports.push_back(row);
+                    check(tuf::identityOf({read(anchor)})==root,"Pinned root changed");
+                    packages::PackageStore apps(home/"apps"/root);
+                    // Each from where it was installed from: two packages of one publisher can have different codes.
+                    auto followed=packages::Library(home/"subscriptions"/(root+".json")).list();
+                    for(auto& s:followed)if(s.policy!="pin")try{
+                        auto source=sourceOf(apps,{s.publisher,s.package,s.branch});
+                        if(source.is_null())source=json::parse(read(d.path()/"source.json"));
+                        for(auto row:attempt({"updates",source.at("location"),utf8(anchor),s.package,s.branch})){row["root"]=root;reports.push_back(row);}
+                    }catch(const std::exception& e){reports.push_back({{"package",s.package},{"error",e.what()}});}
                 }catch(const std::exception& e){reports.push_back({{"error",e.what()}});}
             }
             return reports;
@@ -434,6 +449,8 @@ struct Packages final:module::Feature {
             if(fs::exists(home/"apps"))for(auto& root:fs::directory_iterator(home/"apps")){
                 if(!root.is_directory()||root.is_symlink())continue;
                 packages::PackageStore apps(root.path());
+                std::vector<packages::Subscription> followed;
+                try{followed=packages::Library(home/"subscriptions"/(root.path().filename().string()+".json")).list();}catch(const std::exception&){}
                 for(auto& k:apps.installed())if(auto r=apps.receipt(k)){
                     json page=nullptr;
                     try{
@@ -448,7 +465,9 @@ struct Packages final:module::Feature {
                         auto key=reshareKey(root.path().filename().string(),k);
                         reshared={{"code",from.substr(6)},{"on",kept.contains(key)&&kept[key].value("on",false)}};
                     }
-                    entries.push_back({{"reshare",reshared},{"source",source},{"folder",utf8(apps.versionDir(k,r->version))},{"kind",r->kind},{"shortcuts",shortcuts::kept(apps.slotPath(k))},{"root",root.path().filename().string()},{"publisher",k.publisher},{"package",k.package},{"branch",k.slot},{"version",r->version},{"launch",r->launch},{"page",page},{"pending",bool(apps.pending(k))}});
+                    std::string policy="off";
+                    for(auto& s:followed)if(s.publisher==k.publisher&&s.package==k.package&&s.branch==k.slot)policy=s.policy;
+                    entries.push_back({{"policy",policy},{"reshare",reshared},{"source",source},{"folder",utf8(apps.versionDir(k,r->version))},{"kind",r->kind},{"shortcuts",shortcuts::kept(apps.slotPath(k))},{"root",root.path().filename().string()},{"publisher",k.publisher},{"package",k.package},{"branch",k.slot},{"version",r->version},{"launch",r->launch},{"page",page},{"pending",bool(apps.pending(k))}});
                 }
             }
             return entries;
@@ -496,10 +515,55 @@ struct Packages final:module::Feature {
             }catch(const std::exception&){}
             return out;
         }
-        if(cmd=="launch"||cmd=="verify"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"||cmd=="reshare"||cmd=="unreshare"){
+        if(cmd=="launch"||cmd=="verify"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"||cmd=="reshare"||cmd=="unreshare"||cmd=="newest"||cmd=="follow"||cmd=="repair"){
             packages::PackageStore apps(home/"apps"/p.id(1));
             packages::PackageId k{p.id(2),p.id(3),p.id(4)};
-            if(cmd=="verify"){apps.verify(k);return {{"verified",true}};}
+            if(cmd=="verify"){
+                auto d=apps.inspect(k);
+                std::string names;for(size_t i=0;i<d.programs.size()&&i<5;++i)names+=(i?", ":"")+d.programs[i];
+                check(d.programs.empty(),"These program files are not what the publisher signed: "+names+(d.programs.size()>5?" and more":"")+". Fix the installation to put them right");
+                return {{"verified",true},{"changed",namesOf(d.changed)},{"missing",namesOf(d.missing)},{"added",namesOf(d.added)}};
+            }
+            if(cmd=="newest"){
+                auto source=sourceOf(apps,k);check(source.is_object(),"Crane doesn't know where this came from. Install it again to get updates");
+                auto anchor=utf8(anchorOf(source,p.id(1)));auto where=source.at("location").get<std::string>();
+                auto r=attempt({"review",where,anchor,k.package,k.slot});r["location"]=where;r["anchor"]=anchor;
+                return r;
+            }
+            if(cmd=="follow"){
+                auto policy=p.arg(5);check(policy=="off"||policy=="notify"||policy=="auto"||policy=="pin","Choose off, notify, auto or pin");
+                packages::Library library(home/"subscriptions"/(p.id(1)+".json"));
+                if(policy=="off"){library.unsubscribe(k.publisher,k.package,k.slot);return {{"policy",policy}};}
+                auto r=apps.receipt(k);check(bool(r),"Install it first");
+                auto source=sourceOf(apps,k);check(source.is_object(),"Crane doesn't know where this came from. Install it again to get updates");
+                check(tuf::identityOf({source.at("root").dump()})==p.id(1),"Unexpected publisher");
+                save(home/"sources"/p.id(1)/"root.json",source.at("root"));save(home/"sources"/p.id(1)/"source.json",{{"location",source.at("location")}});
+                library.subscribe({k.publisher,k.package,k.slot,policy,policy=="pin"?r->version:"",0});
+                return {{"policy",policy}};
+            }
+            if(cmd=="repair"){
+                bool all=a.size()>5&&a[5]=="everything";
+                check(a.size()<6||a[5].empty()||all,"The only option is everything");
+                auto r=apps.receipt(k);check(bool(r),"Install it first");
+                check(apps.liveLeases(k)==0,"Close the application first");
+                auto d=apps.inspect(k);
+                if(d.programs.empty()&&d.missing.empty()&&(!all||d.none()))
+                    return {{"restored",json::array()},{"kept",namesOf(d.changed)},{"added",namesOf(d.added)},{"set_aside",json::array()}};
+                // A copy kept for sharing saves the download.
+                if(auto e=reshares().value(reshareKey(p.id(1),k),json::object());token(e.value("folder","")))try{
+                    auto dir=reshareHome()/e["folder"].get<std::string>();
+                    auto rootText=read(dir/"metadata"/"1.root.json",512000);
+                    check(tuf::identityOf({rootText})==p.id(1),"Unexpected publisher");
+                    Kept kept(dir,rootText,k.package,k.slot);
+                    if(kept.pointer.version==r->version&&kept.complete()){
+                        auto session=kept.repo->refresh();release::ReleaseReader reader(*kept.repo,kept.files,release::detectHost());
+                        return repaired(packages::repairRelease(apps,*kept.repo,session,reader,kept.files,k,home/"staging"/p.id(1),all));
+                    }
+                }catch(const tuf::Error& x){if(x.code==tuf::Err::Storage)throw;}
+                 catch(const std::runtime_error&){}
+                auto source=sourceOf(apps,k);check(source.is_object(),"Crane doesn't know where this came from. Remove it and install it again");
+                return attempt({"repair-from",source.at("location"),utf8(anchorOf(source,p.id(1))),k.publisher,k.package,k.slot,all?"everything":""});
+            }
             if(cmd=="reshare"){check(bool(apps.receipt(k)),"Install it first");return reshare(apps,p.id(1),k);}
             if(cmd=="unreshare"){dropReshare(p.id(1),k,false);return {{"stopped",k.package}};}
             if(cmd=="uninstall"){
@@ -525,17 +589,19 @@ struct Packages final:module::Feature {
             proc.lease.detach();
             return {{"pid",proc.pid}};
         }
-        check(cmd=="updates"||cmd=="review"||cmd=="subscribe"||cmd=="install","Unknown package command");
+        check(cmd=="updates"||cmd=="review"||cmd=="subscribe"||cmd=="install"||cmd=="repair-from","Unknown package command");
         Opened src(p.arg(1),p.file(2),trustFor(p.arg(1)));
         auto& root=src.root;
         packages::PackageStore apps(home/"apps"/root);
         packages::Library library(home/"subscriptions"/(root+".json"));
+        if(cmd=="repair-from")
+            return repaired(packages::repairRelease(apps,*src.repo,src.session,src.reader,src.targets,{p.id(3),p.id(4),p.id(5)},home/"staging"/root,a.size()>6&&a[6]=="everything"));
         if(cmd=="updates"){
             json updates=json::array();
-            for(auto& u:library.updates(*src.repo,src.session,src.targets,apps)){
+            for(auto& u:library.updates(*src.repo,src.session,src.targets,apps,a.size()>4?p.id(3):"",a.size()>4?p.id(4):"")){
                 bool automatic=u.subscription.policy=="auto";
                 if(automatic)packages::downloadUpdate(u,*src.repo,src.session,src.reader,src.targets,home/"staging"/root);
-                updates.push_back({{"package",u.subscription.package},{"branch",u.subscription.branch},{"version",u.available},{"downloaded",automatic}});
+                updates.push_back({{"package",u.subscription.package},{"branch",u.subscription.branch},{"publisher",u.subscription.publisher},{"version",u.available},{"downloaded",automatic}});
             }
             return updates;
         }
@@ -572,7 +638,7 @@ struct Packages final:module::Feature {
         auto origin=src.remote?src.location:utf8(src.directory);
         if(cmd=="subscribe"){
             auto policy=a.size()>6?p.id(6):"notify";
-            if(policy=="auto"){
+            {
                 auto dest=home/"sources"/root;
                 save(dest/"root.json",json::parse(src.anchor.rootBytes));
                 save(dest/"source.json",{{"location",origin}});
@@ -626,6 +692,10 @@ struct Packages final:module::Feature {
         return {{"shortcut_problem",shortcutProblem},{"share_problem",shareProblem},{"status",result==packages::Activation::Active?"Installed":"Waiting for application exit"},{"version",ptr.version}};
     }
 
+    static json repaired(const packages::RepairReport& r){
+        return {{"restored",namesOf(r.restored)},{"kept",namesOf(r.keptModified)},{"added",json::array()},{"set_aside",namesOf(r.setAside)}};
+    }
+
     // The library window.
     release::Progress progress;   // declared before the runner, which may still be reporting to it as it closes
     module::Runner runner;
@@ -670,9 +740,13 @@ struct Packages final:module::Feature {
             if(cmd=="list")apps=result;
             else if(cmd=="published"){published=result;runner.status.clear();}
             else if(cmd=="share"||cmd=="unshare"){nextShare={};runner.status.clear();}
-            else if(cmd=="review"||cmd=="review-code"){
+            else if(cmd=="newest"&&result.value("version","")==result.value("installed_version","")){
+                offers.erase(offerKey);runner.status="You have the newest version, "+result.value("version","")+".";
+            }
+            else if(cmd=="review"||cmd=="review-code"||cmd=="newest"){
                 review=result;passOn=false;
-                if(cmd=="review-code"){
+                if(cmd=="newest"){runner.status="Version "+result.value("version","")+" is available. Look it over, then press Update.";details.clear();}
+                if(cmd!="review"){
                     auto put=[&](char* to,size_t n,const char* k){snprintf(to,n,"%s",result.at(k).get<std::string>().c_str());};
                     put(repo,sizeof repo,"location");put(anchor,sizeof anchor,"anchor");put(pkg,sizeof pkg,"package");put(branch,sizeof branch,"branch");
                 }
@@ -682,6 +756,18 @@ struct Packages final:module::Feature {
                 runner.status=cmd=="install"||cmd=="activate"?module::installedText(result):cmd=="refresh-subscriptions"?"Subscriptions checked.":
                     cmd=="reshare"?"Shared. Others can now get it from this computer with the same code.":cmd=="unreshare"?"No longer shared from this computer.":"Done.";
                 if(auto why=result.is_object()?result.value("share_problem",std::string()):std::string();!why.empty())runner.status+=" It couldn't be shared on: "+why;
+                if(cmd=="verify")runner.status=verifiedText(result);
+                if(cmd=="repair")runner.status=repairedText(result);
+                if(cmd=="follow"){listed=false;runner.status=result.value("policy","")=="auto"||result.value("policy","")=="notify"?"Saved. Checking for updates now.":"Saved.";if(runner.status!="Saved.")nextRefresh=0;}
+                if(cmd=="refresh-subscriptions"){
+                    offers=json::object();std::string trouble;
+                    for(auto& row:result){
+                        if(row.contains("version"))offers[row.value("root","")+"/"+row.value("package","")+"/"+row.value("branch","")]=row["version"];
+                        else if(row.contains("error"))trouble+=(trouble.empty()?" ":", ")+row.value("package",std::string("a package"));
+                    }
+                    if(!trouble.empty())runner.status="Checked. These couldn't be reached right now:"+trouble+".";
+                }
+                if(cmd=="install")offers.erase(offerKey);
                 if(cmd=="install"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"||cmd=="reshare"||cmd=="unreshare"){listed=mineListed=false;if(cmd!="reshare"&&cmd!="unreshare")review=nullptr;}
                 if(cmd=="refresh-subscriptions")listed=false;
             }
@@ -695,6 +781,114 @@ struct Packages final:module::Feature {
     }
     bool visible=false;   // its tab was drawn this frame
     void page()override{visible=true;body();}
+    // ---- "More...": everything about one installed package that isn't launching or removing it ----
+    Args details;                                   // {root, publisher, package, branch} of the one shown, or empty
+    std::string offerKey;                           // the update being looked at, as in `offers`
+    json offers=json::object();                     // "<root>/<package>/<branch>" -> the newer version found
+    bool everything=false;
+    static std::string names(const json& list){
+        std::string out;size_t n=list.size();
+        for(size_t i=0;i<n&&i<4;++i)out+=(i?", ":"")+list[i].get<std::string>();
+        return n>4?out+" and "+std::to_string(n-4)+" more":out;
+    }
+    static std::string verifiedText(const json& r){
+        std::string s="Verified. Every program file is exactly what the publisher signed.";
+        if(auto& x=r["added"];!x.empty())s+="\nMade by the program itself: "+names(x)+".";
+        if(auto& x=r["changed"];!x.empty())s+="\nChanged since it was installed, such as settings: "+names(x)+".";
+        if(auto& x=r["missing"];!x.empty())s+="\nMissing: "+names(x)+". Fix installation puts that back.";
+        return s;
+    }
+    static std::string repairedText(const json& r){
+        if(r["restored"].empty()&&r["set_aside"].empty())return r["kept"].empty()&&r["added"].empty()?"Nothing needed fixing.":"Nothing needed fixing. Only the program's own settings or data files differ, and that's fine.";
+        std::string s="Fixed.";
+        if(!r["restored"].empty())s+=" Put back: "+names(r["restored"])+".";
+        if(!r["set_aside"].empty())s+=" Moved away, because the publisher didn't sign them: "+names(r["set_aside"])+".";
+        if(!r["kept"].empty())s+=" Left as they are: "+names(r["kept"])+".";
+        return s;
+    }
+    void detailsWindow(){
+        if(details.empty()||!apps.is_array())return;
+        json* found=nullptr;
+        for(auto& x:apps)if(x["root"]==details[0]&&x["publisher"]==details[1]&&x["package"]==details[2]&&x["branch"]==details[3])found=&x;
+        if(!found){details.clear();return;}
+        auto& app=*found;
+        float em=ui::GetFontSize();
+        auto command=[&](const char* name,Args more={}){Args a={name};a.insert(a.end(),details.begin(),details.end());a.insert(a.end(),more.begin(),more.end());runner.send(std::move(a));};
+        auto title=module::pageTitle(app["page"]);if(title.empty())title=details[2];
+        auto* view=ui::GetMainViewport();
+        ui::SetNextWindowPos(view->GetCenter(),ImGuiCond_Appearing,{0.5f,0.5f});
+        ui::SetNextWindowSize({std::min(44*em,view->WorkSize.x-2*em),std::min(36*em,view->WorkSize.y-4*em)},ImGuiCond_Appearing);
+        bool shown=true;
+        if(ui::Begin((title+"###package details").c_str(),&shown,ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoCollapse)){
+            ui::TextDisabled("%s   %s   %s",details[2].c_str(),app.value("version","").c_str(),details[3].c_str());
+            if(app["page"].is_object()&&ui::CollapsingHeader("About this package")){module::page(app["page"]);ui::TextDisabled("Publisher   %s",details[1].c_str());ui::TextDisabled("Signed with key   %.16s...",details[0].c_str());}
+            ui::BeginDisabled(runner.busy());
+
+            ui::SeparatorText("Updates");
+            bool known=app["source"].is_object();
+            if(!known)module::note("Crane doesn't know where this came from, so it can't look for updates. Installing it again fixes that.");
+            ui::BeginDisabled(!known);
+            auto policy=app.value("policy",std::string("off"));
+            static constexpr std::pair<const char*,const char*> Choices[]={{"off","Only when I look"},{"notify","Tell me about new versions"},{"auto","Download new versions by themselves"},{"pin","Stay on this version"}};
+            const char* now=Choices[0].second;for(auto& [id,label]:Choices)if(policy==id)now=label;
+            ui::SetNextItemWidth(20*em);
+            if(ui::BeginCombo("##updates",now)){
+                for(auto& [id,label]:Choices)if(ui::Selectable(label,policy==id)&&policy!=id)command("follow",{id});
+                ui::EndCombo();
+            }
+            offerKey=details[0]+"/"+details[2]+"/"+details[3];
+            auto offer=offers.value(offerKey,std::string());
+            ui::SameLine();if(ui::Button(offer.empty()?"Check now":("Get "+offer+"...").c_str()))command("newest");
+            ui::EndDisabled();
+            if(policy=="auto")module::note("Installing still waits for you.");
+
+            if(app["reshare"].is_object()){
+                ui::SeparatorText("Redistribution");
+                bool on=app["reshare"]["on"];auto code=app["reshare"]["code"].get<std::string>();
+                char text[64];snprintf(text,sizeof text,"%s",code.c_str());
+                ui::SetNextItemWidth(26*em);ui::InputText("##code",text,sizeof text,ImGuiInputTextFlags_ReadOnly|ImGuiInputTextFlags_AutoSelectAll);
+                ui::SameLine();if(ui::Button(copied==code?"Copied":"Copy")){ui::SetClipboardText(code.c_str());copied=code;}
+                bool want=on;
+                if(ui::Checkbox("Share it from this computer, with the same code",&want))command(want?"reshare":"unreshare");
+                if(on){
+                    auto s=sharing?sharing->status(code):crane::ShareHost::Status{};
+                    if(s.guests)ui::Text("%d %s connected",s.guests,s.guests==1?"person":"people");
+                    else module::note(s.ready?"Ready. Anyone with this code can get it from this computer while Crane is open.":s.trouble.empty()?"Connecting...":s.trouble);
+                }else module::note(PassOnNote);
+            }
+
+            if(app.value("kind","")=="portable"&&shortcuts::supported()){
+                ui::SeparatorText("Shortcuts");
+                std::set<std::string> have;for(auto& x:app["shortcuts"])have.insert(x);
+                bool changed=false;
+                for(auto [which,label]:{std::pair{"desktop","Desktop"},{"applications",module::MenuName}}){
+                    bool on=have.contains(which);
+                    if(ui::Checkbox(label,&on)){changed=true;if(on)have.insert(which);else have.erase(which);}
+                    if(std::string(which)=="desktop")ui::SameLine();
+                }
+                if(changed)command("shortcuts",{shortcuts::text(have)});
+            }
+
+            ui::SeparatorText("Installation");
+            module::note(app.value("folder",std::string()));
+            if(ui::Button("Open install folder"))openFolder(app.value("folder",std::string()));
+            ui::SameLine();if(ui::Button("Verify"))command("verify");
+            ui::SameLine();if(ui::Button("Fix installation")){if(everything)ui::OpenPopup("Reset to how it was installed?");else command("repair");}
+            ui::Checkbox("Also reset settings and everything else in this folder",&everything);
+            module::note(everything?"The folder becomes exactly what the publisher signed. Settings, saves and other files the program put there are deleted."
+                                   :"Puts back program files that changed and files that are missing. Settings and other files the program changed or made stay as they are.");
+            if(ui::BeginPopupModal("Reset to how it was installed?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                ui::TextUnformatted("Settings, saves and other files the program put in its folder are deleted for good.");
+                if(ui::Button("Reset",{9*em,0})){command("repair",{"everything"});everything=false;ui::CloseCurrentPopup();}
+                ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
+                ui::EndPopup();
+            }
+            ui::EndDisabled();
+            if(!runner.status.empty()&&runner.status!="Ready"){ui::Separator();line(runner.status);}
+        }
+        ui::End();
+        if(!shown)details.clear();
+    }
     void openFolder(const std::string& folder){
         auto& io=ui::GetPlatformIO();
         if(folder.empty()||!io.Platform_OpenInShellFn||!io.Platform_OpenInShellFn(ui::GetCurrentContext(),folder.c_str()))runner.status="Could not open "+folder;
@@ -718,7 +912,7 @@ struct Packages final:module::Feature {
             ui::TableSetupColumn("Application",ImGuiTableColumnFlags_WidthStretch);
             ui::TableSetupColumn("Version",ImGuiTableColumnFlags_WidthFixed,6*em);
             ui::TableSetupColumn("Branch",ImGuiTableColumnFlags_WidthFixed,6*em);
-            ui::TableSetupColumn("Actions",ImGuiTableColumnFlags_WidthFixed,35*em);
+            ui::TableSetupColumn("Actions",ImGuiTableColumnFlags_WidthFixed,22*em);
             ui::TableHeadersRow();
             if(!apps.is_array()||apps.empty()){ui::TableNextColumn();ui::TextDisabled("%s",apps.is_array()?"No applications installed yet":"Loading...");}
             if(apps.is_array())for(auto& app:apps){
@@ -733,43 +927,11 @@ struct Packages final:module::Feature {
                 ui::TableNextColumn();
                 auto start=a;if(*launchProfile)start.push_back(launchProfile);
                 if(ui::SmallButton("Launch"))runner.send(start);
-                ui::SameLine();if(ui::SmallButton("Open folder"))openFolder(app.value("folder",std::string()));
-                ui::SameLine();a[0]="verify";if(ui::SmallButton("Verify"))runner.send(a);
-                if(app.value("kind","")=="portable"&&shortcuts::supported()){
-                    ui::SameLine();if(ui::SmallButton("Shortcuts..."))ui::OpenPopup("shortcuts");
-                    if(ui::BeginPopup("shortcuts")){
-                        std::set<std::string> have;for(auto& x:app["shortcuts"])have.insert(x);
-                        bool changed=false;
-                        for(auto [which,label]:{std::pair{"desktop","Desktop"},{"applications",module::MenuName}}){
-                            bool on=have.contains(which);
-                            if(ui::Checkbox(label,&on)){changed=true;if(on)have.insert(which);else have.erase(which);}
-                        }
-                        if(changed){a[0]="shortcuts";auto c=a;c.push_back(shortcuts::text(have));runner.send(c);ui::CloseCurrentPopup();}
-                        ui::EndPopup();
-                    }
-                }
-                if(app["reshare"].is_object()){
-                    bool on=app["reshare"]["on"];auto code=app["reshare"]["code"].get<std::string>();
-                    ui::SameLine();if(ui::SmallButton(on?"Sharing...###pass":"Share...###pass"))ui::OpenPopup("pass it on");
-                    if(ui::BeginPopup("pass it on")){
-                        char shown[64];snprintf(shown,sizeof shown,"%s",code.c_str());
-                        ui::SetNextItemWidth(26*em);ui::InputText("##code",shown,sizeof shown,ImGuiInputTextFlags_ReadOnly|ImGuiInputTextFlags_AutoSelectAll);
-                        ui::SameLine();if(ui::Button(copied==code?"Copied":"Copy")){ui::SetClipboardText(code.c_str());copied=code;}
-                        ui::PushTextWrapPos(ui::GetCursorPosX()+34*em);
-                        if(on){
-                            auto s=sharing?sharing->status(code):crane::ShareHost::Status{};
-                            if(s.guests)ui::Text("%d %s connected",s.guests,s.guests==1?"person":"people");
-                            else ui::TextDisabled("%s",s.ready?"Ready. Anyone with this code can get it from this computer while Crane is open.":s.trouble.empty()?"Connecting...":s.trouble.c_str());
-                            a[0]="unreshare";if(ui::Button("Stop sharing")){runner.send(a);ui::CloseCurrentPopup();}
-                        }else{
-                            ui::TextWrapped("%s",PassOnNote);
-                            a[0]="reshare";if(ui::Button("Share from this computer")){runner.send(a);ui::CloseCurrentPopup();}
-                        }
-                        ui::PopTextWrapPos();ui::EndPopup();
-                    }
-                }
                 if(app.value("pending",false)){ui::SameLine();a[0]="activate";if(ui::SmallButton("Apply update"))runner.send(a);}
                 ui::SameLine();if(ui::SmallButton("Remove..."))ui::OpenPopup("Remove application?");
+                ui::SameLine();
+                if(ui::SmallButton("More...")){Args which(a.begin()+1,a.begin()+5);if(details!=which)everything=false;details=std::move(which);}
+                if(auto o=offers.value(a[1]+"/"+a[3]+"/"+a[4],std::string());!o.empty()&&!app.value("pending",false)){ui::SameLine();ui::TextDisabled("%s is out",o.c_str());}
                 if(ui::BeginPopupModal("Remove application?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
                     ui::Text("Remove %s and keep its user data?",a[3].c_str());
                     if(ui::Button("Remove",{9*em,0})){a[0]="uninstall";a.push_back("--confirm");runner.send(a);ui::CloseCurrentPopup();}
@@ -829,6 +991,7 @@ struct Packages final:module::Feature {
         ui::EndDisabled();
         if(!runner.status.empty()){ui::Spacing();line(runner.status);}
         progress_ui::panel(progress,utf8(home/"logs"/"packages.log"));
+        detailsWindow();
     }
     void reviewPart(){
         {

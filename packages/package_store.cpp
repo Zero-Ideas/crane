@@ -587,8 +587,49 @@ void PackageStore::verify(const PackageId& id) const {
     auto actual = listFiles(versionDir(id, r->version));
     if (actual != r->files) throw Error(Err::Repository, "installed files differ from their receipt");
 }
+bool runsCode(const std::string& path, bool added) {
+    auto name = lower(path.substr(path.rfind('/') + 1));
+    auto dot = name.rfind('.');
+    auto ext = dot == std::string::npos ? std::string() : name.substr(dot + 1);
+    // What the system runs, or loads into a program just because it lies beside it.
+    static const std::set<std::string> native = {"exe", "dll", "com", "scr", "pif", "cpl", "ocx", "sys", "drv", "msi", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "wsf", "hta",
+                                                 "manifest", "local", "lnk", "pyd", "node", "so", "dylib", "sh", "command", "appimage"};
+    // Code a program brings for itself. It may make more of these while it runs, such as caches, but not change the signed ones.
+    static const std::set<std::string> own = {"js", "mjs", "cjs", "py", "pyw", "pyc", "lua", "rb", "pl", "php", "jar", "class", "asar", "wasm"};
+    if (native.count(ext) || name.find(".so.") != std::string::npos) return true;
+#ifndef _WIN32
+    if (ext.empty()) return true;
+#endif
+    return !added && own.count(ext);
+}
+Differences PackageStore::inspect(const PackageId& id, bool programsOnly) const {
+    auto r = receipt(id);
+    if (!r) throw Error(Err::Repository, "not installed");
+    Differences d;
+    auto dir = versionDir(id, r->version);
+    std::set<std::string> seen;
+    std::error_code ec;
+    if (fs::exists(dir, ec)) for (auto it = fs::recursive_directory_iterator(dir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) storage("cannot list " + dir.string());
+        if (linkLike(it->path())) bad("links are not allowed in an installed version: " + it->path().string());
+        if (it->is_directory(ec)) continue;
+        if (!it->is_regular_file(ec)) bad("special file in an installed version: " + it->path().string());
+        auto path = utf8Of(it->path().lexically_relative(dir));
+        seen.insert(path);
+        auto want = r->files.find(path);
+        if (want == r->files.end()) { (runsCode(path, true) ? d.programs : d.added).push_back(path); continue; }
+        bool runs = runsCode(path) || path == r->entry;
+        if (programsOnly && !runs) continue;
+        if (it->file_size(ec) != want->second.first || sha256File(it->path()) != want->second.second) (runs ? d.programs : d.changed).push_back(path);
+    }
+    for (auto& [path, meta] : r->files) if (!seen.count(path)) (runsCode(path) || path == r->entry ? d.programs : d.missing).push_back(path);
+    for (auto* v : {&d.programs, &d.changed, &d.missing, &d.added}) std::sort(v->begin(), v->end());
+    return d;
+}
 fs::path PackageStore::entryPath(const PackageId& id) const {
-    verify(id);
+    if (auto d = inspect(id, true); !d.programs.empty())
+        throw Error(Err::Repository, "This program's files are not what its publisher signed, so it wasn't started: " + d.programs.front() +
+                    (d.programs.size() > 1 ? " and " + std::to_string(d.programs.size() - 1) + " more" : "") + ". Fix the installation, then launch it again");
     auto r = receipt(id);
     if (r->entry.empty()) throw Error(Err::Repository, "this package has no entry file");
     return versionDir(id, r->version) / fs::u8path(r->entry);
@@ -597,6 +638,7 @@ fs::path PackageStore::entryPath(const PackageId& id) const {
 RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const Payload& clean, bool replaceEdits) {
     auto r = receipt(id);
     if (!r) throw Error(Err::Repository, "not installed");
+    auto guard = lockSlot(id);
     if (liveLeases(id) > 0) throw Error(Err::Repository, "close the application before repairing it");
     auto dir = versionDir(id, r->version);
     std::error_code ec;
@@ -605,9 +647,10 @@ RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const
     for (auto& [path, meta] : r->files) {
         auto it = actual.find(path);
         if (it == actual.end()) report.restored.push_back(path);
-        else if (it->second != meta) (replaceEdits ? report.restored : report.keptModified).push_back(path);
+        else if (it->second != meta) (replaceEdits || runsCode(path) || path == r->entry ? report.restored : report.keptModified).push_back(path);
     }
-    if (report.restored.empty() && report.keptModified.empty() && actual.size() == r->files.size()) return report;
+    if (!replaceEdits) for (auto& [path, meta] : actual) if (!r->files.count(path) && runsCode(path, true)) report.setAside.push_back(path);
+    if (report.restored.empty() && report.setAside.empty() && (!replaceEdits || actual.size() == r->files.size())) return report;
 
     auto tmp = versionsDir(id) / (".tmp-" + randomId());
     fs::create_directories(tmp, ec);
@@ -621,12 +664,23 @@ RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const
             fs::rename(tmp, dir, ec);
             if (ec) { fs::rename(old, dir, ec); storage("cannot place the clean copy"); }
             fs::remove_all(old, ec);
-        } else {                                                       // restore only what is missing and keep what the user changed
+        } else {                                                       // keep what the program or the user changed or added
+            auto aside = slotDir(id) / "set-aside" / randomId();
+            for (auto& path : report.setAside) {
+                auto to = aside / fs::u8path(path);
+                fs::create_directories(to.parent_path(), ec);
+                fs::rename(dir / fs::u8path(path), to, ec);
+                if (ec) {                                              // the install folder can be on another drive
+                    fs::copy_file(dir / fs::u8path(path), to, fs::copy_options::overwrite_existing, ec);
+                    if (!ec) fs::remove(dir / fs::u8path(path), ec);
+                }
+                if (ec) storage("cannot move " + path + " away. Close the application and try again");
+            }
             for (auto& path : report.restored) {
                 auto from = tmp / fs::u8path(path), to = dir / fs::u8path(path);
                 fs::create_directories(to.parent_path(), ec);
-                fs::copy_file(from, to, fs::copy_options::none, ec);
-                if (ec) storage("cannot restore " + path);
+                fs::rename(from, to, ec);
+                if (ec) storage("cannot restore " + path + ". Close the application and try again");
             }
             fs::remove_all(tmp, ec);
         }

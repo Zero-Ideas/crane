@@ -62,7 +62,11 @@ public:
 std::vector<std::string> permissionsOf(const Package& pkg);
 std::string launchJsonOf(const Package& pkg);
 
-struct RepairReport { std::vector<std::string> restored, keptModified; };
+struct RepairReport { std::vector<std::string> restored, keptModified, setAside; };
+// How an installed version differs from what was signed. Programs often keep settings, logs and caches next to themselves,
+// so only files that run are held to the signature: `programs` lists those that changed, are gone or don't belong.
+struct Differences { std::vector<std::string> programs, changed, missing, added; bool none() const { return programs.empty() && changed.empty() && missing.empty() && added.empty(); } };
+bool runsCode(const std::string& path, bool added = false);   // by name. For files that weren't signed: could the system or a program load it?
 struct CacheReport { std::vector<std::string> removed, skipped; uint64_t bytes = 0; };
 struct MoveReport { std::vector<std::string> moved, refused; };
 // Why a journaled move could not be reconciled. The journal is kept and nothing is deleted.
@@ -118,13 +122,16 @@ public:
     std::optional<fs::path> location(const PackageId& id) const;   // the chosen install folder, if there is one
     fs::path dataDir(const PackageId& id) const { return slotDir(id) / "data"; }
     fs::path slotPath(const PackageId& id) const { return slotDir(id); }
-    fs::path entryPath(const PackageId& id) const;           // the active version's entry file, after verifying it
+    fs::path entryPath(const PackageId& id) const;           // the active version's entry file, after checking every file that runs
 
     SlotGuard lockSlot(const PackageId& id);                 // waits up to five seconds, then throws Storage
     Lease acquire(const PackageId& id, long pid = 0);        // pid 0 means this process
     size_t liveLeases(const PackageId& id);                  // ignores and removes leases of dead processes
 
     void verify(const PackageId& id) const;                  // every file matches the receipt, nothing extra
+    Differences inspect(const PackageId& id, bool programsOnly = false) const;
+    // Puts back what was signed. Without `replaceEdits`, files the program changed or made stay, except programs: changed ones
+    // are put back, and ones that don't belong move to <slot>/set-aside. With it, the folder becomes exactly what was signed.
     RepairReport repair(const PackageId& id, const Package& pkg, const Payload& clean, bool replaceEdits = true);
     // Removes the application. User data stays unless asked. Refused while the app is running.
     void uninstall(const PackageId& id, bool removeData = false);

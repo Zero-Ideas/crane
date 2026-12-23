@@ -36,7 +36,9 @@ public:
 
     // Reads each subscribed branch through verified metadata. A branch pointer that goes backwards is refused. A withdrawn
     // release is never offered. Pinned subscriptions only ever offer their pinned version.
-    std::vector<Update> updates(tuf::Repository& repo, const tuf::Session& session, release::TargetSource& source, const PackageStore& store);
+    // With `package`, only that one's branch is read: another package of the same publisher may come from somewhere else.
+    std::vector<Update> updates(tuf::Repository& repo, const tuf::Session& session, release::TargetSource& source, const PackageStore& store,
+                                const std::string& package = {}, const std::string& branch = {});
 };
 BranchPointer readPointer(tuf::Repository& repo, const tuf::Session& session, release::TargetSource& source, const std::string& package, const std::string& branch);
 
@@ -50,6 +52,10 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
                           const std::string& approvedReview = {},
                           const fs::path& folder = {},    // when given, the install proceeds only if the release still matches what was reviewed
                           const fs::path& keep = {});     // when given, the verified download is kept below this folder, under its signed path
+
+// Fixes an installation from a clean copy of the version that is installed. See PackageStore::repair.
+RepairReport repairRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader, release::TargetSource& source,
+                           const PackageId& id, const fs::path& staging, bool replaceEdits);
 
 enum class Origin { Local, DeepLink, Draft };
 struct LaunchRequest { PackageId id; std::string profile; Origin origin = Origin::Local; };

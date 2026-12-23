@@ -342,6 +342,25 @@ static void installs() {
         auto gentle = s.repair(id(), ver(pkg, "3.0.0"), v.payload, false);
         CHECK(gentle.restored == std::vector<std::string>({"Atlas.exe"}) && gentle.keptModified == std::vector<std::string>({"assets/readme.txt"}));
         CHECK(slurp(s.versionDir(id(), "3.0.0") / "assets" / "readme.txt") == "my notes");
+        // Settings and logs a program writes beside itself are its own business. Files that run are not.
+        auto at = s.versionDir(id(), "3.0.0");
+        put(at / "atlas.cfg", "volume=3"); put(at / "logs" / "today.log", "hello");
+        CHECK(slurp(s.entryPath(id())) == v.exeBytes);
+        auto own = s.inspect(id());
+        CHECK(own.programs.empty() && own.changed == std::vector<std::string>({"assets/readme.txt"}) && own.added == std::vector<std::string>({"atlas.cfg", "logs/today.log"}));
+        CHECK(s.repair(id(), ver(pkg, "3.0.0"), v.payload, false).restored.empty() && slurp(at / "atlas.cfg") == "volume=3");
+        for (auto* bad : {"version.DLL", "Atlas.exe.manifest", "logs/run.bat"}) {
+            put(at / bad, "planted");
+            EXPECT(Err::Repository, s.entryPath(id()));
+            auto fixed = s.repair(id(), ver(pkg, "3.0.0"), v.payload, false);
+            CHECK(fixed.setAside == std::vector<std::string>({bad}) && !fs::exists(at / bad) && slurp(s.entryPath(id())) == v.exeBytes);
+        }
+        put(at / "Atlas.exe", "tampered");
+        EXPECT(Err::Repository, s.entryPath(id()));
+        CHECK(s.repair(id(), ver(pkg, "3.0.0"), v.payload, false).restored == std::vector<std::string>({"Atlas.exe"}));
+        CHECK(slurp(s.entryPath(id())) == v.exeBytes && slurp(at / "atlas.cfg") == "volume=3" && slurp(at / "assets" / "readme.txt") == "my notes");
+        s.repair(id(), ver(pkg, "3.0.0"), v.payload);                                  // everything: exactly as signed again
+        s.verify(id());
         std::cout << "Repair OK\n";
     }
     {   // uninstall keeps user data unless asked

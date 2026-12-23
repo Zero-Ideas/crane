@@ -153,9 +153,22 @@ with Tidy() as tmp:
             assert (place / "versions" / r["version"] / f).read_bytes() == (game / f).read_bytes(), f
         return r["version"]
 
+    # A damaged installation is fixed from whoever shares it, or from the copy kept for sharing.
+    files = app("ben")["folder"]
+    Path(files, "data/big.bin").unlink()
+    assert run("ben", "repair", *ids("ben"))["restored"] == ["data/big.bin"]
+    assert Path(files, "data/big.bin").read_bytes() == (game / "data/big.bin").read_bytes()
+
     # Cem, who never met Ann's computer, gets it from Ben with Ann's code, and shares it on from the start.
     assert get("cem", "", "share") == "1.0.1"
     assert app("cem")["reshare"]["on"] and len(kept("cem")) == 1
+
+    run("cem", "unreshare", *ids("cem"))
+    Path(app("cem")["folder"], "read me.txt").unlink()
+    assert run("cem", "repair", *ids("cem"))["restored"] == ["read me.txt"]
+    run("cem", "reshare", *ids("cem"))
+    run("cem", "follow", *ids("cem"), "notify")
+    assert run("cem", "refresh-subscriptions") == []
 
     # Ben's copy is damaged. Alone he can't give it to anyone; with Cem there too, the download is finished from Cem.
     with open(kept("ben")[0], "r+b") as f:

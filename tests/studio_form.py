@@ -110,6 +110,29 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run("launch", *ident)["pid"] > 0
     time.sleep(2)
 
+    # What the program writes beside itself doesn't stop it. A changed or planted program does, until it is fixed.
+    (at / "settings.ini").write_text("volume=3")
+    (at / "data/levels/world 1/área/mapa é.txt").write_text("edited", encoding="utf8")
+    (at / "bin/unins000.exe").unlink()
+    assert "unins000.exe" in run("verify", *ident, fail=True) and "Fix the installation" in run("launch", *ident, fail=True)
+    fixed = run("repair", *ident)
+    assert fixed["restored"] == ["bin/unins000.exe"] and fixed["kept"] == ["data/levels/world 1/área/mapa é.txt"], fixed
+    checked = run("verify", *ident)
+    assert checked["added"] == ["settings.ini"] and checked["changed"] and not checked["missing"], checked
+    assert run("launch", *ident)["pid"] > 0
+    time.sleep(2)
+    assert run("repair", *ident)["restored"] == []
+    assert (at / "settings.ini").read_text() == "volume=3"
+    run("repair", *ident, "everything")
+    assert not (at / "settings.ini").exists() and run("verify", *ident) == {"added": [], "changed": [], "missing": [], "verified": True}
+
+    # Updates are followed from where it was installed from.
+    assert app["policy"] == "off" and run("newest", *ident)["version"] == "1.0.0"
+    for policy in "pin", "off", "notify":
+        run("follow", *ident, policy)
+        assert run("list")[0]["policy"] == policy
+    assert run("refresh-subscriptions") == []
+
     # Shortcuts: one with a name that is taken gets another, and the other file is left alone.
     links = base / "links"
     canLink = osname != "macos"
@@ -144,6 +167,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (chosen / "my notes.txt").write_text("keep")
     (game / "data/new.txt").write_text("new in 1.0.1")
     done = run("studio-publish", json.dumps(done))
+    found = run("refresh-subscriptions")
+    assert [(f["package"], f["version"], f["downloaded"]) for f in found] == [(ident[2], "1.0.1", False)], found
+    assert run("newest", *ident)["version"] == "1.0.1"
     review = run("review", *where)
     assert review["installed"] and Path(review["current_folder"]) == chosen, review
     assert "another folder" in run("install", *where, review["approval"], base / "Elsewhere", fail=True)
