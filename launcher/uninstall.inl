@@ -26,7 +26,7 @@ static void removePath(const fs::path& p,std::vector<std::string>& failed){
 // and a folder is removed only once it is empty.
 static void removeProgram(const fs::path& dir,std::vector<std::string>& failed){
     std::error_code ec;
-    for(auto name:{"Crane.exe","CraneLauncher.exe","cranectl.exe","CraneBootstrap.exe","CraneBroker.exe",
+    for(auto name:{"Crane.exe","CraneLauncher.exe","CraneLauncher.exe.old","cranectl.exe","CraneBootstrap.exe","CraneBroker.exe",
                    "Crane","CraneLauncher","cranectl","CraneBootstrap","CraneBroker","README.md"})
         if(fs::is_regular_file(dir/name,ec))removePath(dir/name,failed);
     if(fs::is_directory(dir/"Crane.app",ec))removePath(dir/"Crane.app",failed);

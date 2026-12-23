@@ -98,7 +98,7 @@ int main(int argc,char** argv)try{
                         check(have->sha256==digest,target+" was already published with different bytes. Raise the version first.");
                         continue;
                     }
-                    constexpr size_t chunk=1u<<20;
+                    constexpr size_t chunk=128u<<10;   // an update fetches only the pieces that differ from the version before
                     json sums=json::array();
                     for(size_t i=0;i<bytes.size();i+=chunk)sums.push_back(tuf::sha256Hex(std::string_view(bytes).substr(i,chunk)));
                     author.put(target,bytes,json{{"chunks",{{"size",chunk},{"sha256",sums}}}}.dump());

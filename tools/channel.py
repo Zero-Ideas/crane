@@ -31,7 +31,9 @@ def ensure_release(repo, tag):
 
 
 def existing_assets(repo, tag):
-    return {a["name"] for a in json.loads(gh("release", "view", tag, "-R", repo, "--json", "assets"))["assets"]}
+    """What is fully uploaded: name -> size."""
+    return {a["name"]: a["size"] for a in json.loads(gh("release", "view", tag, "-R", repo, "--json", "assets"))["assets"]
+            if a.get("state", "uploaded") == "uploaded"}
 
 
 def launchers(releases):
@@ -54,7 +56,9 @@ def upload(folder, repo, tag, releases=None):
         raise SystemExit("Refusing to upload key material")
     ensure_release(repo, tag)
     # Targets and versioned metadata first; the timestamp that points at them last, as a reader expects.
-    rest = [p for p in files if p.name != TIMESTAMP]
+    # The big files belong to one version and never change once signed, so those already there stay.
+    there = existing_assets(repo, tag)
+    rest = [p for p in files if p.name != TIMESTAMP and not (p.stat().st_size > 256 * 1024 and there.get(p.name) == p.stat().st_size)]
     for i in range(0, len(rest), 20):
         gh("release", "upload", tag, "-R", repo, "--clobber", *map(str, rest[i:i + 20]))
     gh("release", "upload", tag, "-R", repo, "--clobber", str(folder / TIMESTAMP))
@@ -69,7 +73,7 @@ def upload(folder, repo, tag, releases=None):
     stale = sorted(n for n in existing_assets(repo, tag) if (n.startswith("crane-") or n.startswith("CraneLauncher-")) and n not in keep)
     for name in stale:
         gh("release", "delete-asset", tag, name, "-R", repo, "-y")
-    print(json.dumps({"uploaded": len(files), "removed": len(stale), "release": f"{repo}@{tag}"}, indent=2))
+    print(json.dumps({"uploaded": len(rest) + 1, "already_there": len(files) - len(rest) - 1, "removed": len(stale), "release": f"{repo}@{tag}"}, indent=2))
 
 
 def canonical(value):

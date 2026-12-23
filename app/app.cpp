@@ -5,6 +5,7 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "host.hpp"
+#include "launcher_update.hpp"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <cstring>
@@ -818,6 +819,7 @@ int main(int argc,char** argv){
             managedLauncher=crane::path(argv[2]);managedProfile=fs::absolute(crane::path(argv[4]));
         }
         for(int i=0;i<argc;++i)launchArgs.push_back(argv[i]);
+        if(auto base=SDL_GetBasePath();base&&!managedLauncher.empty())crane::renewLauncher(crane::path(base),fs::absolute(managedLauncher));
         rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();run(smoke);
         if(restartRequested){   // after the engine and its profile endpoint have shut down
             std::vector<const char*> args;

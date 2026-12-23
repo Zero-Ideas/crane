@@ -250,6 +250,30 @@ struct Console {
         ch.offered=parseSet(ch.text,{});
         return ch;
     }
+    // An identical copy of a release file that is already on this computer, or nothing.
+    fs::path sameFile(const std::string& name,const std::string& sha){
+        std::error_code ec;
+        std::vector<fs::path> places;
+        for(auto& s:releaseSets(home))if(auto f=s.files.find(name);f!=s.files.end()&&f->second.sha256==sha)places.push_back(s.file(name));
+        for(auto& b:mods::catalog)if(mods::providesLibrary(b)&&name==mods::fileName(b))places.push_back(home/"modules"/b.id/sha/name);
+        for(auto& f:places)if(fs::is_regular_file(f,ec))try{if(mods::sha256File(f)==sha)return f;}catch(const std::exception&){}
+        return {};
+    }
+    // The newest version of it on this computer, whose unchanged pieces needn't be downloaded again.
+    fs::path olderFile(const std::string& name){
+        std::error_code ec;const ReleaseSet* best=nullptr;auto sets=releaseSets(home);
+        for(auto& s:sets)if(s.has(name)&&fs::is_regular_file(s.file(name),ec)&&(!best||release::compareVersions(s.version,best->version)>0))best=&s;
+        if(best)return best->file(name);
+        for(auto& b:mods::catalog)if(mods::providesLibrary(b)&&name==mods::fileName(b))try{
+            if(auto r=record(b.id))if(auto f=home/"modules"/b.id/json::parse(*r).value("sha256","")/name;fs::is_regular_file(f,ec))return f;
+        }catch(const std::exception&){}
+        return {};
+    }
+    std::optional<std::string> record(const std::string& id){
+        std::error_code ec;auto f=mods::recordFile(home,id);
+        if(!fs::exists(f,ec))return std::nullopt;
+        return read(f,4096);
+    }
     // Downloads one file of a published version into `dir`, checked against the signed metadata. Returns the bytes
     // actually fetched (a resumed download fetches less).
     uint64_t fetch(Channel& ch,release::Stager& stager,const std::string& version,const std::string& name,
@@ -259,7 +283,10 @@ struct Console {
         check(d.found,"The update channel no longer offers "+name+" for Crane "+version+". Update Crane first.");
         check(d.descriptor.sha256==sha,"release.json and the signed metadata disagree about "+name);
         if(addTotal)release::reportTotal((uint64_t)d.descriptor.length);
-        release::reportLog("Downloading "+name+" ("+release::byteText((uint64_t)d.descriptor.length)+")");
+        auto older=olderFile(name);
+        auto length=(uint64_t)d.descriptor.length,missing=older.empty()?length:release::missingBytes(d.descriptor,older);
+        if(missing<length)stager.seed(d.descriptor,older);
+        release::reportLog("Downloading "+name+" ("+(missing<length?release::byteText(missing)+" changed of ":"")+release::byteText(length)+")");
         auto staged=stager.stage(d.descriptor);
         release::reportLog("Verified "+name+" against the signed release");
         fs::create_directories(dir);
@@ -309,30 +336,53 @@ struct Console {
         bool newer=!current||release::compareVersions(offered.version,current->version)>0;
         json out={{"current",current?json(current->version):json(nullptr)},{"available",offered.version},{"update",newer},
                   {"platform",ch.base},{"sizes",sizes(offered)}};
-        if(a[0]=="release-check")return out;
         std::set<std::string> ids(a.begin()+1,a.end());
         for(auto& id:ids)check(mods::bundled(id)!=nullptr,"Unknown module "+id);
         auto pr=store.load();
         ids.insert(pr.requested.begin(),pr.requested.end());
         for(auto& [id,v]:pr.installed)ids.insert(id);
         auto libraries=libraryFiles(ids);
+        if(a[0]=="release-check"){
+            // What updating this computer really costs: unchanged files and unchanged pieces are taken from what is here.
+            if(newer&&current){
+                uint64_t cost=0;
+                for(auto& [name,f]:offered.files){
+                    if((isModuleFile(name)&&!libraries.count(name))||!sameFile(name,f.sha256).empty())continue;
+                    auto d=ch.o->repo->lookup(ch.o->session,ch.base+"/"+offered.version+"/"+name);
+                    auto older=olderFile(name);
+                    cost+=d.found&&!older.empty()?release::missingBytes(d.descriptor,older):f.length;
+                }
+                out["download"]=cost;
+            }
+            return out;
+        }
         if(!newer){out["status"]="up to date";release::reportLog("Crane "+offered.version+" is already the newest");return out;}
         release::reportLog("Crane "+offered.version+" is available"+(current?" (this computer has "+current->version+")":""));
         auto dest=downloadRoot(home)/fs::u8path(offered.version);
-        std::vector<std::string> wanted;
+        std::vector<std::string> wanted,kept;
+        if(!offered.files.empty()){std::error_code e;fs::remove(dest/"complete",e);}   // until every wanted file is here
         uint64_t size=0;
         std::error_code ec;
         for(auto& [name,f]:offered.files){
             if(isModuleFile(name)&&!libraries.count(name))continue;   // a module nobody here chose
             auto file=dest/fs::u8path(name);
             if(fs::is_regular_file(file,ec)&&fs::file_size(file,ec)==f.length&&mods::sha256File(file)==f.sha256)continue;
+            if(auto same=sameFile(name,f.sha256);!same.empty()){
+                fs::create_directories(dest);
+                auto tmp=file;tmp+=".partial";
+                fs::copy_file(same,tmp,fs::copy_options::overwrite_existing);
+                check(mods::sha256File(tmp)==f.sha256,"Copy failed verification: "+name);
+                fs::rename(tmp,file);
+                kept.push_back(name);
+                continue;
+            }
             wanted.push_back(name);size+=f.length;
         }
         uint64_t fetched=0;
-        if(wanted.empty())release::reportLog("Crane "+offered.version+" was already downloaded");
+        if(!kept.empty())release::reportLog(std::to_string(kept.size())+" of "+std::to_string(kept.size()+wanted.size())+" files haven't changed");
+        if(wanted.empty())release::reportLog("Nothing to download for Crane "+offered.version);
         else{
             release::reportTotal(size);   // the installer sets its own install total: its copy is the install
-            fs::remove(dest/"complete",ec);   // until every wanted file is here
             release::Stager stager(*ch.o->repo,ch.o->targets,home/"staging"/"releases");
             for(auto& name:wanted){
                 auto& f=offered.files.at(name);
@@ -342,7 +392,7 @@ struct Console {
         }
         {std::ofstream(dest/"release.json",std::ios::binary)<<ch.text;}
         {std::ofstream(dest/"complete")<<"1";}
-        out["files"]=wanted;
+        out["files"]=wanted;out["unchanged"]=kept;
         // Keep the two newest downloads: the one Crane may still be running from, and the new one.
         std::vector<ReleaseSet> downloads;
         for(auto& s:releaseSets(home))if(s.downloaded)downloads.push_back(s);

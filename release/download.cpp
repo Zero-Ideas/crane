@@ -43,6 +43,29 @@ ChunkMap chunkMapOf(const Descriptor& d) {
     return map;
 }
 
+uint64_t missingBytes(const Descriptor& d, const fs::path& older) {
+    auto map = chunkMapOf(d);
+    uint64_t length = (uint64_t)d.length, missing = 0;
+    std::ifstream in(older, std::ios::binary);
+    if (!in || map.sha256.empty()) return length;
+    std::string buf;
+    for (size_t i = 0; i < map.sha256.size(); ++i) {
+        buf.resize((size_t)std::min<uint64_t>(map.chunkSize, length - i * map.chunkSize));
+        if (!in.read(buf.data(), (std::streamsize)buf.size())) return missing + (length - i * map.chunkSize);
+        if (hashOf(buf) != map.sha256[i]) missing += buf.size();
+    }
+    return missing;
+}
+void Stager::seed(const Descriptor& d, const fs::path& older) {
+    std::error_code ec;
+    auto part = dir / (d.sha256 + ".part");
+    if (fs::exists(part, ec) || fs::exists(dir / (d.sha256 + ".staged"), ec)) return;   // an interrupted download is further along
+    fs::create_directories(dir, ec);
+    if (!fs::copy_file(older, part, ec) || ec) { fs::remove(part, ec); return; }
+    if (fs::file_size(part, ec) > (uint64_t)d.length) fs::resize_file(part, (uintmax_t)d.length, ec);
+    if (ec) fs::remove(part, ec);
+}
+
 void Stager::discard(const Descriptor& d) {
     std::error_code ec;
     fs::remove(dir / (d.sha256 + ".part"), ec);

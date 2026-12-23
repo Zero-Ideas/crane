@@ -4,7 +4,7 @@ CranePublish creates keys (outside the project), signs a releases folder and exp
 checks the channel, downloads the newer set, verifies every file, installs modules from it and starts Crane from it.
 A changed file in the repository is refused. A launcher with its own releases folder works with no channel at all.
 """
-import hashlib, json, os, platform, shutil, subprocess, sys, tempfile
+import hashlib, json, os, platform, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 launcher, publish = (Path(p).resolve() for p in sys.argv[1:3])
@@ -178,4 +178,55 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not plan["blockers"], plan
     run("apply", plan["approval"], "packages", prof=local, environment=offline)
     run("release-check", fail=True, prof=local, environment=offline)   # no channel in this mode
-    print("signed channel: init, sign, refresh, export, check, download, verify, install, tamper refused, offline OK")
+    # The next version changes a few bytes of one file. Only those pieces are downloaded; the rest is what is here already.
+    data = (staged / f"Crane{exe}").read_bytes() + b"!"      # it still runs
+    (staged / f"Crane{exe}").write_bytes(data)
+    manifest["version"] = "9.0.1"
+    manifest["files"][f"Crane{exe}"]["sha256"] = hashlib.sha256(data).hexdigest()
+    manifest["files"][f"Crane{exe}"]["length"] = len(data)
+    (staged / "release.json").write_text(json.dumps(manifest, indent=2))
+    tool("sign", "--keys", keys, "--repo", repo, "--releases", project / "releases")
+    damaged = cache / launcher.name                    # a copy that went bad here is downloaded again, not reused
+    spoiled = bytearray(damaged.read_bytes())
+    spoiled[1000] ^= 0xFF
+    damaged.write_bytes(bytes(spoiled))
+    shutil.rmtree(app / "releases")                    # the offline check left intact copies there
+    piece = 128 * 1024
+    changed = piece + (len(data) - 1) % piece + 1
+    check = run("release-check")
+    assert check["update"] and check["download"] == changed, check
+    got = run("release-download")
+    assert sorted(got["files"]) == sorted([f"Crane{exe}", launcher.name]) and got["downloaded"] == changed, got
+    assert set(got["unchanged"]) == (core | {module}) - set(got["files"]), got
+    newer = cache.with_name("9.0.1")
+    for name in core | {module}:
+        assert hashlib.sha256((newer / name).read_bytes()).hexdigest() == manifest["files"][name]["sha256"], name
+    assert run("release-info")["version"] == "9.0.1" and not run("release-check")["update"]
+
+    # Started from that download, Crane renews an older installed launcher, and leaves a newer or loose one alone.
+    if os.name == "nt":
+        for version, renewed in (("9.0.0", True), ("9.0.2", False), (None, False)):
+            place = tmp / f"installed-{version}"
+            place.mkdir()
+            shutil.copy2(launcher, place / launcher.name)
+            with open(place / launcher.name, "ab") as f:
+                f.write(b"old")
+            before = (place / launcher.name).read_bytes()
+            if version:
+                (place / "releases" / host_os / host_cpu).mkdir(parents=True)
+                (place / "releases" / host_os / host_cpu / "release.json").write_text(json.dumps({**manifest, "version": version}))
+            p = subprocess.Popen([newer / "Crane.exe", "--managed-launcher", place / launcher.name, "--profile", tmp / "desk"],
+                                 env=dict(env, SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software", CRANE_RENDEZVOUS="off",
+                                          CRANE_LOOPBACK_ONLY="1"))
+            try:
+                until = time.time() + (20 if renewed else 3)
+                while time.time() < until and (place / launcher.name).read_bytes() == before:
+                    time.sleep(0.2)
+                assert p.poll() is None, p.returncode
+            finally:
+                p.kill()
+                p.wait()
+            now = (place / launcher.name).read_bytes()
+            assert now == ((newer / launcher.name).read_bytes() if renewed else before), version
+            assert [f.name for f in place.iterdir() if f.is_file()] == [launcher.name], list(place.iterdir())
+    print("signed channel: init, sign, refresh, export, check, download, verify, install, tamper refused, offline, only changes downloaded OK")

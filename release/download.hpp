@@ -34,6 +34,8 @@ struct ChunkMap {
 };
 // Reads the signed "chunks" field of the target. A chunk map that is not part of the signed metadata is never used.
 ChunkMap chunkMapOf(const Descriptor& d);
+// How much of the target `older` doesn't already hold in the same place.
+uint64_t missingBytes(const Descriptor& d, const std::filesystem::path& older);
 
 struct StageResult {
     std::filesystem::path file;    // complete, hash-verified, ready for the installer
@@ -53,6 +55,8 @@ public:
     // Throws LengthOrHash when any range or the whole file fails verification. Corrupt ranges are never kept.
     // Rechecks authorization (generation and freshness) after the transfer and again before returning.
     StageResult stage(const Descriptor& d, const std::atomic<bool>* cancel = nullptr);
+    // Starts from an older version of the file: its pieces that are still the same won't be fetched. Never trusted, only compared.
+    void seed(const Descriptor& d, const std::filesystem::path& older);
     // Removes any partial or staged data for this digest.
     void discard(const Descriptor& d);
 };

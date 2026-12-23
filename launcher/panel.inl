@@ -294,7 +294,7 @@ struct Panel {
             ui::EndDisabled();
             if(!bare()&&offer.is_object()&&offer.value("update",false)){
                 ui::SameLine();
-                std::string label="Download "+offer["available"].get<std::string>()+" and restart";
+                std::string label="Download "+offer["available"].get<std::string>()+(offer.contains("download")?" ("+release::byteText(offer["download"].get<uint64_t>())+")":"")+" and restart";
                 if(ui::Button(label.c_str()))runAsync([this]{c.run({"release-download"});return json{{"kind","download"}};},"Updating Crane");
             }
             if(!updateStatus.empty()){ui::SameLine();ui::TextDisabled("%s",updateStatus.c_str());}
