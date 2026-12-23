@@ -141,7 +141,8 @@ static void recovery(const fs::path& base,std::string mode){
     a.resume(false);
     wait([&]{return b.view.in.resume;});
     auto saved=b.view.in.reused;
-    require(saved>1024*1024&&!a.view.out.done,"received without approval");
+    require(!a.view.out.done,"received without approval");
+    require(saved>1024*1024,("only "+std::to_string(saved)+" bytes were saved before the interruption").c_str());
     if(mode=="deny"){
         b.cancel(true);wait([&]{return !a.view.out;});
         return;

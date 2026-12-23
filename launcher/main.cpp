@@ -11,6 +11,7 @@
 #include "imgui_impl_sdlrenderer3.h"
 #include "chrome.hpp"
 #include "progress_ui.hpp"
+#include "popup.hpp"
 #include <future>
 #include <fstream>
 #include <sstream>

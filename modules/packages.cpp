@@ -745,7 +745,7 @@ struct Packages final:module::Feature {
             }
             else if(cmd=="review"||cmd=="review-code"||cmd=="newest"){
                 review=result;passOn=false;
-                if(cmd=="newest"){runner.status="Version "+result.value("version","")+" is available. Look it over, then press Update.";details.clear();}
+                if(cmd=="newest"){runner.status="Version "+result.value("version","")+" is available. Look it over, then press Update.";closing=!details.empty();}
                 if(cmd!="review"){
                     auto put=[&](char* to,size_t n,const char* k){snprintf(to,n,"%s",result.at(k).get<std::string>().c_str());};
                     put(repo,sizeof repo,"location");put(anchor,sizeof anchor,"anchor");put(pkg,sizeof pkg,"package");put(branch,sizeof branch,"branch");
@@ -806,20 +806,21 @@ struct Packages final:module::Feature {
         if(!r["kept"].empty())s+=" Left as they are: "+names(r["kept"])+".";
         return s;
     }
+    static constexpr const char* DetailsPopup="###package details";
+    bool detailsAsked=false,closing=false;
     void detailsWindow(){
         if(details.empty()||!apps.is_array())return;
         json* found=nullptr;
         for(auto& x:apps)if(x["root"]==details[0]&&x["publisher"]==details[1]&&x["package"]==details[2]&&x["branch"]==details[3])found=&x;
-        if(!found){details.clear();return;}
-        auto& app=*found;
+        if(!found)closing=true;
+        if(!crane::stillOpen(DetailsPopup,detailsAsked)){details.clear();closing=false;return;}
+        json none;auto& app=found?*found:none;
         float em=ui::GetFontSize();
         auto command=[&](const char* name,Args more={}){Args a={name};a.insert(a.end(),details.begin(),details.end());a.insert(a.end(),more.begin(),more.end());runner.send(std::move(a));};
-        auto title=module::pageTitle(app["page"]);if(title.empty())title=details[2];
-        auto* view=ui::GetMainViewport();
-        ui::SetNextWindowPos(view->GetCenter(),ImGuiCond_Appearing,{0.5f,0.5f});
-        ui::SetNextWindowSize({std::min(44*em,view->WorkSize.x-2*em),std::min(36*em,view->WorkSize.y-4*em)},ImGuiCond_Appearing);
+        auto title=found?module::pageTitle(app["page"]):std::string();if(title.empty())title=details[2];
         bool shown=true;
-        if(ui::Begin((title+"###package details").c_str(),&shown,ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoCollapse)){
+        if(crane::beginPopup((title+DetailsPopup).c_str(),&shown,44)){
+            if(closing)ui::CloseCurrentPopup();else{
             ui::TextDisabled("%s   %s   %s",details[2].c_str(),app.value("version","").c_str(),details[3].c_str());
             if(app["page"].is_object()&&ui::CollapsingHeader("About this package")){module::page(app["page"]);ui::TextDisabled("Publisher   %s",details[1].c_str());ui::TextDisabled("Signed with key   %.16s...",details[0].c_str());}
             ui::BeginDisabled(runner.busy());
@@ -877,17 +878,19 @@ struct Packages final:module::Feature {
             ui::Checkbox("Also reset settings and everything else in this folder",&everything);
             module::note(everything?"The folder becomes exactly what the publisher signed. Settings, saves and other files the program put there are deleted."
                                    :"Puts back program files that changed and files that are missing. Settings and other files the program changed or made stay as they are.");
-            if(ui::BeginPopupModal("Reset to how it was installed?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            if(crane::beginPopup("Reset to how it was installed?")){
                 ui::TextUnformatted("Settings, saves and other files the program put in its folder are deleted for good.");
                 if(ui::Button("Reset",{9*em,0})){command("repair",{"everything"});everything=false;ui::CloseCurrentPopup();}
                 ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
                 ui::EndPopup();
             }
             ui::EndDisabled();
+            if(runner.busy()&&progress.lineCount()){if(auto p=progress.snapshot();p.active){ui::Separator();progress_ui::bar(p);}}
             if(!runner.status.empty()&&runner.status!="Ready"){ui::Separator();line(runner.status);}
+            }
+            ui::EndPopup();
         }
-        ui::End();
-        if(!shown)details.clear();
+        if(!shown||closing){details.clear();closing=detailsAsked=false;}
     }
     void openFolder(const std::string& folder){
         auto& io=ui::GetPlatformIO();
@@ -932,7 +935,7 @@ struct Packages final:module::Feature {
                 ui::SameLine();
                 if(ui::SmallButton("More...")){Args which(a.begin()+1,a.begin()+5);if(details!=which)everything=false;details=std::move(which);}
                 if(auto o=offers.value(a[1]+"/"+a[3]+"/"+a[4],std::string());!o.empty()&&!app.value("pending",false)){ui::SameLine();ui::TextDisabled("%s is out",o.c_str());}
-                if(ui::BeginPopupModal("Remove application?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                if(crane::beginPopup("Remove application?")){
                     ui::Text("Remove %s and keep its user data?",a[3].c_str());
                     if(ui::Button("Remove",{9*em,0})){a[0]="uninstall";a.push_back("--confirm");runner.send(a);ui::CloseCurrentPopup();}
                     ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
@@ -965,7 +968,7 @@ struct Packages final:module::Feature {
                     ui::SameLine();
                     if(s.guests)ui::Text("%d %s connected",s.guests,s.guests==1?"person":"people");
                     else ui::TextDisabled("%s",s.ready?"Ready":s.trouble.empty()?"Connecting...":s.trouble.c_str());
-                    if(ui::BeginPopupModal("Stop sharing?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                    if(crane::beginPopup("Stop sharing?")){
                         ui::TextUnformatted("This computer will stop answering this code for good, so nobody gets updates through it.\nCopies people already installed stay as they are, and anyone who shares theirs can still pass that version on.");
                         if(ui::Button("Stop sharing",{9*em,0})){runner.send({"unshare",p["package"],p["branch"]});ui::CloseCurrentPopup();}
                         ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();

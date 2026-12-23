@@ -1215,7 +1215,7 @@ struct Networks final:module::Feature {
             ui::BeginGroup();ui::TextUnformatted(who.c_str());ui::TextDisabled("%s",on?"Online":"Offline");ui::EndGroup();
             ui::SameLine(ui::GetContentRegionMax().x-8*em);
             if(ui::Button("Remove friend"))ui::OpenPopup("Remove friend?");
-            if(ui::BeginPopupModal("Remove friend?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            if(crane::beginPopup("Remove friend?")){
                 ui::Text("You and %s won't be able to message each other any more.",who.c_str());
                 ui::BeginDisabled(talk.busy());
                 if(ui::Button("Remove",{8*em,0})){talk.send({"network-friend-remove",id});ui::CloseCurrentPopup();}
@@ -1531,8 +1531,7 @@ struct Networks final:module::Feature {
             if(!count)ui::TextDisabled(pkgs.empty()?(owner?"No packages yet. Share one from your library below.":"The owner hasn't shared any packages yet."):"Nothing matches.");
             ui::EndChild();
             if(openReview)ui::OpenPopup("Install package?");
-            ui::SetNextWindowPos(ui::GetMainViewport()->GetWorkCenter(),ImGuiCond_Always,{.5f,.5f});   // it grows once the package is checked
-            if(ui::BeginPopupModal("Install package?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            if(crane::beginPopup("Install package?")){
                 if(!pkgReview.is_object())ui::TextDisabled("%s",runner.busy()?"Checking the package...":runner.status.c_str());
                 else{
                     auto room=ui::GetMainViewport()->WorkSize;
@@ -1621,7 +1620,7 @@ struct Networks final:module::Feature {
                 if(ui::Button("Replace admin key..."))ui::OpenPopup("Replace admin key?");
                 ui::SameLine();button("Refresh checkpoint",{"network-refresh",selected});
                 ui::EndDisabled();
-                if(ui::BeginPopupModal("Replace admin key?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                if(crane::beginPopup("Replace admin key?")){
                     ui::PushTextWrapPos(ui::GetCursorPosX()+em*28);
                     ui::TextWrapped("Use the recovery key to trust this history. Open invites stop working.");
                     ui::PopTextWrapPos();

@@ -324,7 +324,7 @@ struct Panel {
         command("Show versions",{"status",installRoot});ui::SameLine();
         command("Start active version",{"start",installRoot,kind});
         if(ui::Button("Roll back..."))ui::OpenPopup("Return to previous version?");
-        if(ui::BeginPopupModal("Return to previous version?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+        if(crane::beginPopup("Return to previous version?")){
             ui::Text("Switch %s back to the previous verified slot?",kind=="core"?"Crane":"the launcher");
             float em=ui::GetFontSize();
             if(ui::Button("Roll back",{9*em,0})){
@@ -343,7 +343,7 @@ struct Panel {
     void uninstallPopup(){
         const char* title="Uninstall Crane?";
         if(askUninstall){ui::OpenPopup(title);askUninstall=false;removal=Removal{};}
-        if(!ui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize))return;
+        if(!crane::beginPopup(title))return;
         float em=ui::GetFontSize();
         ui::PushTextWrapPos(ui::GetCursorPosX()+em*30);
         ui::TextUnformatted("This removes:");
@@ -393,7 +393,7 @@ struct Panel {
         ui::EndDisabled();
         uninstallPopup();
         if(about){ui::OpenPopup("About Crane Launcher");about=false;}
-        if(ui::BeginPopupModal("About Crane Launcher",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+        if(crane::beginPopup("About Crane Launcher")){
             ui::Text("Crane Launcher %s   /   C++20 + Dear ImGui\n\nInstalls the modules Crane attaches to and keeps Crane up to date.\nModules are verified by SHA-256 before Crane loads them.",CRANE_VERSION);
             ui::TextDisabled("Profile   %s",utf8(c.home).c_str());
             if(ui::Button("Close"))ui::CloseCurrentPopup();

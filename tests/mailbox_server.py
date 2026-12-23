@@ -95,6 +95,8 @@ def make_handler(store):
             pass
 
         def reply(self, status, body=b"", kind="text/plain", door=None):
+            if status == 413:   # closing on an unread body makes Windows abort the connection before the reply is read
+                self.rfile.read(min(max(int(self.headers.get("Content-Length", "0")), 0), 8 * BOARD_BYTES))
             self.send_response(status)
             if door is not None:
                 self.send_header("x-crane-door", door)

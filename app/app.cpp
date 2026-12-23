@@ -5,6 +5,7 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "host.hpp"
+#include "popup.hpp"
 #include "launcher_update.hpp"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -568,7 +569,7 @@ struct Desktop {
         bool incoming=v.in.resume;
         const auto& j=incoming?v.in:v.out;
         if(j.resume&&!ui::IsPopupOpen(title))ui::OpenPopup(title);
-        if(!ui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize))return;
+        if(!crane::beginPopup(title))return;
         if(!j.resume)ui::CloseCurrentPopup();
         else {
             ui::PushTextWrapPos(ui::GetCursorPosX()+ui::GetFontSize()*28);
@@ -678,7 +679,7 @@ struct Desktop {
     void popups(const View& v){
         resumePopup(v);
         if(settings){ui::OpenPopup("Settings");settings=false;}
-        if(ui::BeginPopupModal("Settings",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+        if(crane::beginPopup("Settings")){
             ui::TextDisabled("Changes apply to the next tunnel.");
             ui::InputText("Display name",name,sizeof name);
             ui::InputTextWithHint("Bind IPv4","Automatic (same-network listener)",ip,sizeof ip);
@@ -700,14 +701,14 @@ struct Desktop {
             ui::EndPopup();
         }
         if(credits){ui::OpenPopup("Credits");credits=false;}
-        if(ui::BeginPopupModal("Credits",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+        if(crane::beginPopup("Credits")){
             ui::TextUnformatted("Logo");ui::SameLine(6*ui::GetFontSize());ui::TextUnformatted("Josh");ui::SameLine();
             ui::TextLinkOpenURL("github.com/joshcayo","https://github.com/joshcayo");
             ui::Spacing();if(ui::Button("Close",{9*ui::GetFontSize(),0}))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
         if(about){ui::OpenPopup("About Crane");about=false;}
-        if(ui::BeginPopupModal("About Crane",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+        if(crane::beginPopup("About Crane")){
             ui::TextUnformatted("Crane " CRANE_VERSION "   /   C++20 + Dear ImGui\n\nShare only with people you trust.\nNames are chosen by peers. Review Contents before accepting.\nShort codes are swapped through Crane's meeting point, which only\never sees encrypted connection details, never your files.\nIf it can't be reached, Crane falls back to long codes and a reply code.");
             if(ui::Button("Close"))ui::CloseCurrentPopup();
             ui::EndPopup();

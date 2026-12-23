@@ -1,4 +1,4 @@
-bool showGroup=false;
+bool showGroup=false,groupAsked=false;
 Uint64 nextGroupPoll=0,groupRequest=0;
 std::map<std::string,bool> chosen;
 std::map<std::string,std::array<char,1024>> groupReplies;   // reply codes typed per waiting recipient
@@ -13,15 +13,15 @@ json groupCall(const char* cmd,json params=json::object()){
     return response.at("result");
 }
 void groupPanel(){
-    ui::SetNextWindowSize({610,435},ImGuiCond_FirstUseEver);
-    if(!ui::Begin("Send to multiple people",&showGroup)){ui::End();return;}
+    if(!crane::stillOpen("Send to multiple people",groupAsked)){showGroup=false;return;}
+    if(!crane::beginPopup("Send to multiple people",&showGroup,46)){if(!showGroup)groupAsked=false;return;}
     if(SDL_GetTicks()>=nextGroupPoll){
         nextGroupPoll=SDL_GetTicks()+350;
         auto result=groupCall("group-list");
         if(result.is_object())groupSessions=result["sessions"];
         if(!groupDelivery.empty())groupProgress=groupCall("group-status",{{"delivery",groupDelivery}});
     }
-    ui::TextWrapped("Create a separate code for each recipient. They join in the main Crane window and send a reply code back. On the same network the reply arrives by itself.");
+    ui::TextWrapped("Create a separate code for each recipient. They join in the main Crane window and send a reply code back. On the same network the reply arrives by itself. You can close this while you wait; nothing is lost.");
     if(ui::Button("Create recipient code")){
         groupError.clear();nextGroupPoll=0;
         groupCall("group-host",{{"name",name},{"address",ip},{"broker",broker},{"ice",ice}});
@@ -85,5 +85,6 @@ void groupPanel(){
         ui::PopID();
     }
     if(!groupError.empty())ui::TextWrapped("%s",groupError.c_str());
-    ui::End();
+    if(!showGroup)groupAsked=false;
+    ui::EndPopup();
 }

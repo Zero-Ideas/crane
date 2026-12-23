@@ -347,7 +347,7 @@ struct Studio final:module::Feature {
         ui::SameLine();if(ui::Button("Save draft")){notice.clear();runner.send({"studio-save",spec().dump()});}
         if(!form.id.empty()){
             ui::SameLine();if(ui::Button("Remove from list..."))ui::OpenPopup("Remove from list?");
-            if(ui::BeginPopupModal("Remove from list?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            if(crane::beginPopup("Remove from list?")){
                 ui::TextUnformatted("This forgets these settings. Versions you already published stay available.");
                 if(ui::Button("Remove",{8*em,0})){runner.send({"studio-remove",form.id,"--confirm"});ui::CloseCurrentPopup();}
                 ui::SameLine();if(ui::Button("Cancel",{8*em,0}))ui::CloseCurrentPopup();

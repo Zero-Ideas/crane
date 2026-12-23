@@ -1,4 +1,5 @@
 #pragma once
+#include "popup.hpp"
 // The system's file and folder dialogs, and the install folder field that Packages and Networks share.
 #include "module_impl.hpp"
 #include <chrono>
