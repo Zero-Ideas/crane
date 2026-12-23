@@ -38,6 +38,9 @@ PublishResult promote(release::Author& author, const std::string& package, const
 // Revokes every build of a release and withdraws any branch pointing at it.
 void withdraw(release::Author& author, const std::string& package, const std::string& version);
 
+// The branch's current revision. 0 when it has never been published.
+int64_t branchRevision(release::Author& author, const std::string& package, const std::string& branch);
+
 // Repository layout shared with the client.
 std::string releasePath(const std::string& package, const std::string& version, const std::string& file);
 std::string branchPath(const std::string& package, const std::string& branch);

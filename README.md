@@ -42,6 +42,23 @@ With the Networks module, the Networks tab lists your networks down the left, li
 
 Online status, file offers and package lists use the meeting point's short-lived rooms. Each room is named and encrypted with a key that only holders of the network's history can work out. Every entry is signed by a member's device key and checked against the member list.
 
+## Publishing a program or files
+
+1. In **Studio**, press **New package** and choose the folder (or file) to publish. Subfolders are kept. For a program or game, Crane suggests which program to run.
+2. Give it a name, your publisher name and a version. **Install folder name** is what Crane suggests to whoever installs it. Tick the shortcuts to suggest. **Launch options** and **Page and details** hold everything else, and there is no manifest to write.
+3. Press **Publish**. Crane packs the folder, test-installs it when it fits this computer, signs it and raises the version for next time. The signing keys and repository are made the first time, in the profile's `studio` folder. Back that folder up: without its keys you can't publish updates to the same packages. Signatures last 180 days, and publishing anything renews them.
+4. In **Packages**, press **Install here...** to try it. Before anything is installed, Crane shows what the signed release says: version, publisher and signing key, the program it runs and its launch options, system, size, license, what's new, other programs inside and every file. The install folder and the desktop and Start menu shortcuts are filled in and can be changed (**Shortcuts...** in the library changes them later). Shortcuts follow updates and go away when the package is removed. Crane keeps each version in a `versions` folder inside it, updates stay in the same place, and removing the package leaves any files you added there.
+
+Published packages are on your computer only. Other people can install them once the `studio/repository` folder is hosted at an HTTPS address. A package holds up to 65,000 files and 2 GB per system. Windows also limits full paths to 260 characters, so use a short install folder for deeply nested files. Studio's **Advanced** page keeps the tools for hand-written manifests.
+
+## Transfer speed
+
+Files of 1 MB or more in total travel over [QUIC](https://github.com/ngtcp2/ngtcp2) with BBR, directly between the two computers and separately encrypted. It keeps its speed over long distances and on lines that lose some data. If that connection can't be made or drops, the transfer carries on over the ordinary one.
+
+Sending the same files again skips the parts the other person still has from the last delivery, as long as they receive into the same folder. Package downloads and Crane's own updates fetch up to eight parts at once and continue after an interruption.
+
+Both people need the same version of Crane.
+
 ## Resuming an interrupted delivery
 
 Use updated copies of Crane on both devices. After a disconnect or crash, reopen Crane on the same user profiles, create a fresh invite, join and approve the tunnel. Either person can host. A matching interrupted transfer opens **Resume previous transfer?** on the sender first. If the sender accepts, the receiver gets the same choice with the saved byte count. Both must accept. Crane checks the partial files against the source and sends the remaining bytes to the original destination. Leave the source files and destination unchanged.
@@ -70,7 +87,7 @@ The script bootstraps a pinned vcpkg checkout under deps, builds the desktop cli
 
 ## Dependencies
 
-Dear ImGui 1.92.9b, SDL 3.4.22, libsodium 1.0.22, nlohmann/json 3.12.0 and libdatachannel 0.25.0. See licenses/ in the archive. MPL source and vcpkg patches are available from [libdatachannel](https://github.com/paullouisageneau/libdatachannel/tree/v0.25.0), [libjuice](https://github.com/paullouisageneau/libjuice/tree/v1.7.6) and the [pinned vcpkg ports](https://github.com/microsoft/vcpkg/tree/9818f30a97c7d9a6e00fc86708cd065773d16ec8/ports).
+Dear ImGui 1.92.9b, SDL 3.4.22, libsodium 1.0.22, nlohmann/json 3.12.0, libdatachannel 0.25.0 and ngtcp2 1.26.0. See licenses/ in the archive. MPL source and vcpkg patches are available from [libdatachannel](https://github.com/paullouisageneau/libdatachannel/tree/v0.25.0), [libjuice](https://github.com/paullouisageneau/libjuice/tree/v1.7.6) and the [pinned vcpkg ports](https://github.com/microsoft/vcpkg/tree/9818f30a97c7d9a6e00fc86708cd065773d16ec8/ports).
 
 ## Command line
 

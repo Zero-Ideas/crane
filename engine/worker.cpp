@@ -113,6 +113,8 @@ Worker::Worker(fs::path home) : journal_(openJournal(home, status_)), thread([th
             std::lock_guard lock(mutex); status_ = e.what(); recorder.reset();
         }
     };
+    FastTimer timer;
+    bool again = false;                    // data moved: go straight on instead of waiting
     for (;;) {
         std::deque<Action> work;
         {
@@ -120,7 +122,8 @@ Worker::Worker(fs::path home) : journal_(openJournal(home, status_)), thread([th
             auto& s = peer.view;
             snapshot_ = s;
             auto interval = s.phase == View::Idle ? 500ms : s.in || s.out ? 1ms : s.phase == View::Online ? 12ms : 20ms;
-            cv.wait_for(lock, interval, [&] { return !queue.empty() || stopping; });
+            timer.set(s.in || s.out);
+            if (!again) cv.wait_for(lock, interval, [&] { return !queue.empty() || stopping; });
             if (stopping) break;
             work.swap(queue);
         }
@@ -128,7 +131,7 @@ Worker::Worker(fs::path home) : journal_(openJournal(home, status_)), thread([th
             try { peer.view.error.clear(); action(peer); }
             catch (const std::exception& e) { peer.view.error = e.what(); }
         }
-        peer.tick();
+        again = peer.tick();
         record(false);
     }
     peer.close();

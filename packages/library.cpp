@@ -18,7 +18,7 @@ using tuf::Err;
 using tuf::Error;
 
 namespace {
-constexpr int64_t MaxSmall = 256 * 1024;
+constexpr int64_t MaxSmall = 4 << 20;   // a release lock lists every file and chunk, so big applications need room
 std::string slurp(const fs::path& p) { std::ifstream in(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()); }
 void writeAtomic(const fs::path& file, const std::string& bytes) {
     std::error_code ec;
@@ -166,7 +166,7 @@ void downloadUpdate(const Update& u,tuf::Repository& repo,const tuf::Session& se
 }
 
 Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader, release::TargetSource& source,
-                          const std::string& package, const std::string& branch, const std::string& version, const fs::path& staging, bool allowDowngrade, const std::string& approvedReview) {
+                          const std::string& package, const std::string& branch, const std::string& version, const fs::path& staging, bool allowDowngrade, const std::string& approvedReview, const fs::path& folder) {
     auto f = fetchRelease(repo, session, reader, source, package, version);
     if (!approvedReview.empty() && reviewOf(f, package, version).digest != approvedReview)
         throw Error(Err::Stale, "this release changed since you reviewed it. Review it again", package);
@@ -197,7 +197,7 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
         repo.revalidate(f.resolved.manifest);
         repo.revalidate(f.resolved.build);
         source.commitCheck();
-    });
+    }, folder);
     stager.discard(f.resolved.build);
     if (release::current) {                                  // a single file is copied, not unpacked: count it here
         auto s = release::current->snapshot();
@@ -264,7 +264,7 @@ Running Launcher::start(const LaunchRequest& req) {
         return out + L"\"";
     };
     std::wstring cmd = quote(entry.wstring());
-    for (auto& a : args) cmd += L" " + quote(std::wstring(a.begin(), a.end()));
+    for (auto& a : args) cmd += L" " + quote(fs::u8path(a).wstring());
     wchar_t root[MAX_PATH]; GetEnvironmentVariableW(L"SystemRoot", root, MAX_PATH);
     std::wstring env;                                    // a clean slate: no Crane tokens, no inherited secrets
     auto add = [&](const std::wstring& k, const std::wstring& v) { env += k + L"=" + v; env.push_back(L'\0'); };

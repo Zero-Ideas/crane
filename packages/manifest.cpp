@@ -1,4 +1,5 @@
 #include "manifest.hpp"
+#include <cstring>
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -288,6 +289,15 @@ std::vector<std::string> strings(const Node& n, const char* where, size_t minIte
 void require(bool ok, const char* code) { if (!ok) semantic(code); }
 }
 
+bool folderName(const std::string& s) {
+    if (s.empty() || s.size() > 64 || s.front() == ' ' || s.front() == '.' || s.back() == ' ' || s.back() == '.') return false;
+    if (std::any_of(s.begin(), s.end(), [](unsigned char c) { return c < 0x20 || std::strchr("\\/:*?\"<>|", c); })) return false;
+    std::string stem = s.substr(0, s.find('.'));
+    std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    for (auto* r : {"con", "prn", "aux", "nul"}) if (stem == r) return false;
+    return !(stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) && std::isdigit((unsigned char)stem[3]));
+}
+
 void validate(const Node& doc) {
     table(doc, "manifest");
     for (auto& [k, v] : doc.fields)
@@ -311,7 +321,7 @@ void validate(const Node& doc) {
 
     auto& install = *doc.get("install");
     strictTable(install, {{"kind", Node::String, true, nullptr, {"portable", "archive", "content", "declarative", "addon", "collection"}}, {"entry", Node::String, false, kPath, {}, 512},
-                {"shortcuts", Node::Array, false}, {"preserve", Node::Array, false}, {"host", Node::String, false, kDotted, {}, 96}}, "install");
+                {"shortcuts", Node::Array, false}, {"preserve", Node::Array, false}, {"host", Node::String, false, kDotted, {}, 96}, {"folder", Node::String, false, folderName, {}, 64}}, "install");
     auto kind = install.get("kind")->s;
     if (auto* s = install.get("shortcuts")) strings(*s, "install.shortcuts", 1, 2, nullptr, {"applications", "desktop"});
     if (auto* p = install.get("preserve")) strings(*p, "install.preserve", 1, 32, kPath);
@@ -407,7 +417,7 @@ Package read(const Node& d) {
     p.id = text(d.get("package"), "id"); p.name = text(d.get("package"), "name"); p.version = text(d.get("package"), "version");
     p.publisher = text(d.get("package"), "publisher"); p.branch = text(d.get("release"), "branch");
     auto& install = *d.get("install");
-    p.kind = text(&install, "kind"); p.entry = text(&install, "entry");
+    p.kind = text(&install, "kind"); p.entry = text(&install, "entry"); p.folder = text(&install, "folder");
     if (auto* x = install.get("preserve")) for (auto& i : x->items) p.preserve.push_back(i.s);
     if (auto* x = install.get("shortcuts")) for (auto& i : x->items) p.shortcuts.push_back(i.s);
     if (auto* c = d.get("component")) for (auto& i : c->items) p.components.push_back(i.get("id")->s);

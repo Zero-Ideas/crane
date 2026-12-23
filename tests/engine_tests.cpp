@@ -26,7 +26,7 @@ static void until(ipc::Client& c, const std::function<bool(const json&)>& pred, 
     for (;;) {
         auto s = ok(c, req("status"));
         if (pred(s)) return;
-        require(Clock::now() < deadline, (std::string("timed out: ") + what).c_str());
+        require(Clock::now() < deadline, (std::string("timed out: ") + what + " " + s.dump()).c_str());
         std::this_thread::sleep_for(5ms);
     }
 }
@@ -44,7 +44,8 @@ int main() {
         auto base = fs::canonical(fs::temp_directory_path()) / ("CraneEngine-" + std::to_string(randombytes_random()));
         fs::create_directory(base);
         write(base / "src" / "small.bin", 50000);
-        write(base / "src" / "big.bin", 48u << 20);
+        write(base / "src" / "big.bin", 1);
+        fs::resize_file(base / "src" / "big.bin", 512u << 20);   // must still be under way when a busy test machine looks
         std::mutex logLock; std::string logs;
         auto logger = [&](const std::string& l) { std::lock_guard lock(logLock); logs += l + "\n"; };
         Engine ea(base / "a", logger), eb(base / "b", logger);
@@ -101,7 +102,12 @@ int main() {
             auto replay = a.call(req("offer", {{"paths", json::array({(base / "src" / "small.bin").string()})}}, {{"idempotency_key", "offer-1"}}));
             require(replay["ok"] && replay["replayed"] == true && replay["result"] == first, "replay returns the first result");
             require(code(a, req("offer", {{"paths", json::array({(base / "src" / "big.bin").string()})}}, {{"idempotency_key", "offer-1"}})) == "KEY_REUSED", "key reuse");
-            require(ok(a, req("jobs", {{"state", "offered"}}))["jobs"].size() == 1, "duplicate submission created a second job");
+            // The offer is answered just before its job is recorded, so wait for the record, then for a second one not to come.
+            auto offered = [&] { return ok(a, req("jobs", {{"state", "offered"}}))["jobs"].size(); };
+            for (auto end = Clock::now() + 10s; !offered() && Clock::now() < end;) std::this_thread::sleep_for(5ms);
+            std::this_thread::sleep_for(100ms);
+            auto count = offered();
+            require(count == 1, ("expected one job for a repeated submission, found " + std::to_string(count)).c_str());
         }
         // B sees one pending job. Two clients race to accept it.
         json pending;
@@ -158,8 +164,9 @@ int main() {
         {
             ea.worker().offer({base / "src" / "big.bin"});                   // what the GUI does
             json p2;
-            until(b, [&](const json& s) { p2 = s["incoming"]; return !p2.is_null() && p2["pending"] == true; }, "big offered");
-            eb.worker().accept(eb.worker().get().in.items, {});               // GUI accepts
+            until(b, [&](const json& s) { p2 = s["incoming"]; return !p2.is_null() && p2["pending"] == true && p2["title"] == "big.bin"; }, "big offered");   // not the one just declined
+            auto shown = eb.worker().get();
+            require(eb.worker().accept(shown.in.items, {}).get(), ("acceptance refused, B showed " + p2.dump() + " then " + shown.in.title).c_str());   // GUI accepts
             until(a, [](const json& s) { return !s["outgoing"].is_null() && s["outgoing"]["done"].get<uint64_t>() > 0; }, "big in flight");
             std::string id = ok(a, req("status"))["outgoing"]["id"];
             require(!id.empty(), "GUI job has an engine id");

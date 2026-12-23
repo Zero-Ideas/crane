@@ -2,6 +2,7 @@
 // Owner tools (create, invite, approve, rotate) are the "admin" feature, a capability of this same library that
 // the host reports through featureActive.
 #include "module_impl.hpp"
+#include "pick.hpp"
 #include "shared.hpp"
 #include "network.hpp"
 #include "ipc.hpp"
@@ -13,12 +14,6 @@
 #include <set>
 #include <optional>
 #include <thread>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <shobjidl.h>
-#endif
 
 namespace console {
 using namespace crane;
@@ -112,34 +107,6 @@ inline std::optional<std::string> get(const std::string& box,const std::string& 
     }
 }
 inline void close(const std::string& box){try{crane::Mailbox(point(),box).remove(true);}catch(const std::exception&){}}
-}
-// Asks for files (or one folder) to send. Empty when cancelled. Runs the system dialog on the calling thread.
-inline std::vector<fs::path> pickPaths(bool folder){
-    std::vector<fs::path> out;
-#ifdef _WIN32
-    bool com=SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE));
-    IFileOpenDialog* d=nullptr;
-    if(SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&d)))){
-        FILEOPENDIALOGOPTIONS o=0;d->GetOptions(&o);
-        d->SetOptions(o|FOS_FORCEFILESYSTEM|FOS_FILEMUSTEXIST|(folder?FOS_PICKFOLDERS:FOS_ALLOWMULTISELECT));
-        d->SetTitle(folder?L"Choose a folder to send":L"Choose files to send");
-        IShellItemArray* items=nullptr;
-        if(SUCCEEDED(d->Show(nullptr))&&SUCCEEDED(d->GetResults(&items))){
-            DWORD n=0;items->GetCount(&n);
-            for(DWORD i=0;i<n;++i){
-                IShellItem* it=nullptr;PWSTR name=nullptr;
-                if(SUCCEEDED(items->GetItemAt(i,&it))&&SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH,&name))){out.emplace_back(name);CoTaskMemFree(name);}
-                if(it)it->Release();
-            }
-            items->Release();
-        }
-        d->Release();
-    }
-    if(com)CoUninitialize();
-#else
-    (void)folder;
-#endif
-    return out;
 }
 inline std::string sizeText(double bytes){
     const char* units[]={"bytes","KB","MB","GB","TB"};int u=0;
@@ -503,7 +470,9 @@ struct Networks final:module::Feature {
             if(cmd=="network-package-review")
                 return module::callFeature({"review",(*found)["location"],root.text(),a[3],branch});
             check(a.size()>=5,"Review the package first");
-            return module::callFeature({"install",(*found)["location"],root.text(),a[3],branch,a[4]});
+            Args to={"install",(*found)["location"],root.text(),a[3],branch,a[4],a.size()>5?a[5]:""};
+            if(a.size()>6)to.push_back(a[6]);
+            return module::callFeature(to);
         }
         return std::nullopt;
     }
@@ -854,6 +823,7 @@ struct Networks final:module::Feature {
     // Packages: the network's catalog, a review waiting for Install, and the owner's library for adding.
     json pkgs=json::array(),library=json::array(),pkgReview;
     std::string pkgFor,pkgCategory="All",reviewPublisher,reviewPackage;
+    char installFolder[1024]{};module::FolderPick folderPick;
     char search[96]{},pkgSearch[96]{},nameBuf[49]{},categoryBuf[41]{},channelBuf[65]="announcements";
     char net[128]{},newName[97]{},joinCode[96]{},archive[1024]{},rule[100]="public",backup[1024]{},post[8192]{};
     char codeFile[1024]{},requestFile[1024]{},uses[8]="1",inviteId[96]{},publisher[128]{},pkg[128]{},branch[100]="stable";
@@ -946,8 +916,10 @@ struct Networks final:module::Feature {
                 library=result;runner.status.clear();
             }else if(cmd=="network-package-review"){
                 pkgReview=result;runner.status.clear();
+                snprintf(installFolder,sizeof installFolder,"%s",text(result,"install_folder").c_str());
             }else if(cmd=="network-package-install"){
                 notice=text(result,"status")=="Installed"?reviewPackage+" is installed. Find it on the Packages tab.":text(result,"status");
+                if(auto why=text(result,"shortcut_problem");!why.empty())notice+=" The shortcut couldn't be made: "+why;
                 pkgReview=nullptr;pkgFor.clear();runner.status.clear();
             }else if(cmd=="network-bind"){
                 current=result;pkgFor.clear();categoryBuf[0]='\0';runner.status.clear();
@@ -1024,7 +996,7 @@ struct Networks final:module::Feature {
         s->task=std::async(std::launch::async,[this,s,net,device,folder,from]{
             std::string session;
             try{
-                auto paths=pickPaths(folder);
+                auto paths=module::pickPaths(folder,folder?"Choose a folder to send":"Choose files to send");
                 if(paths.empty()){s->set("");s->done=true;return;}
                 json list=json::array(),names=json::array();double bytes=0;
                 for(auto& p:paths){
@@ -1545,20 +1517,22 @@ struct Networks final:module::Feature {
             if(!count)ui::TextDisabled(pkgs.empty()?(owner?"No packages yet. Share one from your library below.":"The owner hasn't shared any packages yet."):"Nothing matches.");
             ui::EndChild();
             if(openReview)ui::OpenPopup("Install package?");
+            ui::SetNextWindowPos(ui::GetMainViewport()->GetWorkCenter(),ImGuiCond_Always,{.5f,.5f});   // it grows once the package is checked
             if(ui::BeginPopupModal("Install package?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-                ui::PushTextWrapPos(ui::GetCursorPosX()+28*em);
                 if(!pkgReview.is_object())ui::TextDisabled("%s",runner.busy()?"Checking the package...":runner.status.c_str());
                 else{
-                    ui::Text("%s %s",reviewPackage.c_str(),text(pkgReview,"version").c_str());
-                    ui::TextDisabled("from %s",text(pkgReview,"publisher").c_str());
-                    if(pkgReview.contains("page")&&pkgReview["page"].is_object())module::page(pkgReview["page"]);
-                    auto perms=pkgReview.value("permissions",json::array());
-                    if(perms.is_array()&&!perms.empty()){ui::TextDisabled("It asks for:");for(auto& x:perms)ui::BulletText("%s",x.is_string()?x.get<std::string>().c_str():x.dump().c_str());}
+                    auto room=ui::GetMainViewport()->WorkSize;
+                    ui::BeginChild("summary",{std::min(38*em,room.x*.85f),std::min(32*em,room.y*.7f)});
+                    module::packageSummary(pkgReview);
+                    ui::Spacing();
+                    module::installFolderField(pkgReview,installFolder,sizeof installFolder,folderPick);
+                    module::shortcutBoxes(pkgReview);
+                    ui::EndChild();
                 }
-                ui::PopTextWrapPos();
                 ui::Spacing();
                 ui::BeginDisabled(!pkgReview.is_object()||runner.busy());
-                if(ui::Button("Install",{8*em,0})){runner.send({"network-package-install",selected,reviewPublisher,reviewPackage,text(pkgReview,"approval")});ui::CloseCurrentPopup();}
+                if(ui::Button(pkgReview.is_object()&&pkgReview.value("installed",false)?"Update":"Install",{8*em,0})){
+                    runner.send({"network-package-install",selected,reviewPublisher,reviewPackage,text(pkgReview,"approval"),installFolder,module::shortcutChoice(pkgReview)});ui::CloseCurrentPopup();}
                 ui::EndDisabled();ui::SameLine();
                 if(ui::Button("Cancel",{8*em,0})){pkgReview=nullptr;ui::CloseCurrentPopup();}
                 ui::EndPopup();

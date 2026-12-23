@@ -79,7 +79,7 @@ os.environ["VCPKG_ROOT"] = str(ports)
 if not vcpkg.exists():
     run(ports / ("bootstrap-vcpkg.bat" if windows else "bootstrap-vcpkg.sh"), "-disableMetrics")
 sdl = "sdl3[core,x11,wayland,dbus]" if system == "Linux" else "sdl3"
-run(vcpkg, "install", *(f"{name}:{triplet}" for name in ("libdatachannel", "libsodium", "sqlite3", "zlib", "openssl", "curl[core,ssl]", sdl)))
+run(vcpkg, "install", *(f"{name}:{triplet}" for name in ("libdatachannel", "libsodium", "sqlite3", "zlib", "openssl", "curl[core,ssl]", "ngtcp2[openssl]", sdl)))
 
 build = Path("build/desktop")
 flags = ["-A", "ARM64" if arch == "arm64" else "x64"] if windows else []

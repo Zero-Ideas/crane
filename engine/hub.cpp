@@ -176,8 +176,9 @@ void Hub::finishRecipient(Delivery& d, Rec& r, Session*) {
     } catch (...) {}   // bookkeeping never interrupts a transfer
 }
 
-void Hub::step() {
-    for (auto& s : sessions_) s.peer->tick();
+bool Hub::step() {
+    bool moved = false;
+    for (auto& s : sessions_) moved |= s.peer->tick();
     for (auto& d : deliveries_) {
         for (auto& r : d.recs) {
             if (terminal(r.state)) continue;
@@ -217,19 +218,25 @@ void Hub::step() {
             finishRecipient(d, r, s);
         }
     }
+    return moved;
 }
 
 void Hub::loop() {
+    FastTimer timer;
+    bool again = false;
+    auto lastMoved = Clock::now() - 1h;
     for (;;) {
         std::deque<std::function<void()>> work;
         {
             std::unique_lock lock(mutex_);
-            cv_.wait_for(lock, 2ms, [&] { return !queue_.empty() || stopping_; });
+            if (again) lastMoved = Clock::now();
+            timer.set(Clock::now() - lastMoved < 2s);
+            if (!again) cv_.wait_for(lock, 2ms, [&] { return !queue_.empty() || stopping_; });
             if (stopping_) break;
             work.swap(queue_);
         }
         for (auto& w : work) w();
-        step();
+        again = step();
     }
     for (auto& s : sessions_) s.peer->close();
 }

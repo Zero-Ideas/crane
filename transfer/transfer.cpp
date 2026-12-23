@@ -1,5 +1,14 @@
 #include "crane.hpp"
 #include "json.hpp"
+#include "bulk.hpp"
+#include "pool.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <optional>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -23,7 +32,8 @@ namespace crane {
 using json=nlohmann::json;
 namespace {
 constexpr uint64_t MaxBytes=1ULL<<44;
-constexpr size_t MaxEntries=30000, MaxManifest=4*1024*1024, Part=16384-9;
+constexpr size_t MaxEntries=30000, MaxManifest=4*1024*1024, Part=16384-9, Big=1024*1024;
+constexpr uint64_t Small=1024*1024;   // files up to this size are read and written several at a time
 std::string randomId() {
     std::array<unsigned char,12> data; randombytes_buf(data.data(),data.size());
     char buf[25]; sodium_bin2hex(buf,sizeof buf,data.data(),data.size()); return buf;
@@ -143,13 +153,71 @@ bool safePath(const std::string& s) {
 }
 
 #include "resume.hpp"
+#include "reuse.hpp"
+namespace {
+std::string shaOf(const std::string& data){
+    unsigned char d[32];char hex[65];
+    crypto_hash_sha256(d,(const unsigned char*)data.data(),data.size());
+    sodium_bin2hex(hex,sizeof hex,d,sizeof d);return hex;
+}
+struct Loaded {std::string data,sha;};
+Loaded loadSmall(const Entry& f){
+    checkTree(f.src.parent_path());
+    require(ordinary(f.src),"Source replaced");
+    std::ifstream in(f.src,std::ios::binary);
+    require(in.good(),"Cannot open source");
+    Loaded l;l.data.resize((size_t)f.bytes);
+    in.read(l.data.data(),(std::streamsize)l.data.size());
+    require(!in.bad()&&(uint64_t)in.gcount()==f.bytes,"Source changed during transfer");
+    in.close();
+    require(fs::last_write_time(f.src)==f.stamp&&fs::file_size(f.src)==f.bytes,"Source changed");
+    l.sha=shaOf(l.data);return l;
+}
+void storeSmall(const fs::path& dst,const std::string& data,const std::string& sha){
+    require(shaOf(data)==sha,"SHA-256 verification failed");
+    checkTree(dst.parent_path());
+#ifdef _WIN32
+    HANDLE h=CreateFileW(dst.c_str(),FILE_APPEND_DATA,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    require(h!=INVALID_HANDLE_VALUE,"Cannot create received file");
+    DWORD written=0;
+    bool ok=data.empty()||(WriteFile(h,data.data(),(DWORD)data.size(),&written,nullptr)&&written==data.size());
+    ok=CloseHandle(h)&&ok;
+#else
+    int h=::open(dst.c_str(),O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY|O_CLOEXEC,0600);
+    require(h>=0,"Cannot create received file");
+    size_t written=0;bool ok=true;
+    while(written<data.size()){
+        auto n=::write(h,data.data()+written,data.size()-written);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0){ok=false;break;}
+        written+=n;
+    }
+    ok=::close(h)==0&&ok;
+#endif
+    require(ok,"Write failed");
+    markInternet(dst);
+}
+}
 
 struct Peer::Impl {
     fs::path home,stage,final;
     View& v;
     std::unique_ptr<Tunnel> net;
+    Bulk bulk;                   // carries the files
+    std::string ice;
+    bool moved=false,finishing=false;
     Job in,out;
     std::ifstream reader,partialReader;
+    std::map<size_t,std::future<Loaded>> ahead;       // sending: small files being read before their turn
+    std::map<size_t,std::vector<bool>> have;          // sending: blocks the receiver can copy from an older delivery
+    std::map<size_t,uint64_t> answered;               // sending: files with an older copy, and the blocks answered so far
+    size_t olderCount=0;bool patient=true;            // sending: how many such files there are, and whether answers still come
+    std::optional<Clock::time_point> stalled;
+    std::map<size_t,fs::path> older;                  // receiving: those older copies
+    std::string small;                                // receiving: the small file that is arriving
+    std::ifstream copying;size_t copyingFile=0;
+    Compare announce,match;
+    Pool readers{4},writers{8};
     ResumeStore store{home/"Resume"};
     std::map<std::string,std::string> matches;
     std::set<std::string> advertised;
@@ -170,13 +238,17 @@ struct Peer::Impl {
     ~Impl(){pause();}
     void pause(){
         if(writing())closeWriter();
+        stopReceiving();stopSending();
         if(in.ticket.empty()||(!in.active&&!in.restoring))discard();
         else {stage.clear();in={};v.in={};}
         pendingStage.clear();partialReader=std::ifstream();
         matches.clear();advertised.clear();
         reader=std::ifstream();out={};v.out={};
     }
+    void stopReceiving(){finishing=false;writers.cancel();match.reset();older.clear();small.clear();copying=std::ifstream();}
+    void stopSending(){readers.cancel();announce.reset();ahead.clear();have.clear();answered.clear();olderCount=0;patient=true;stalled.reset();}
     void discard() {
+        stopReceiving();
         partialReader=std::ifstream();
         if(in.active||in.restoring)store.erase(true,in.ticket);
         pendingStage.clear();
@@ -188,8 +260,13 @@ struct Peer::Impl {
         }
         in={};v.in={};
     }
-    void resetSend(){store.erase(false,out.ticket);reader=std::ifstream();out={};v.out={};}
+    void resetSend(){stopSending();store.erase(false,out.ticket);reader=std::ifstream();out={};v.out={};}
     void send(json j){sendPacket(net->channel(),"J"+j.dump());}
+    // File data and what must follow it in order. Everything else goes straight through the tunnel.
+    void sendOrdered(std::string packet){
+        moved=true;
+        bulk.send(std::move(packet));
+    }
     void offer(Paths roots) {
         require(v.phase==View::Online && !v.out,"Already sending or disconnected");
         Job next;next.id=++serial;
@@ -242,7 +319,60 @@ struct Peer::Impl {
             }
         }
         in.active=true;v.in.pending=false;in.start=Clock::now();
-        send({{"op","accept"},{"id",in.id},{"progress",v.in.reports}});
+        if(v.in.total>=Big)older=olderCopies(dest,in.files);
+        send({{"op","accept"},{"id",in.id},{"progress",v.in.reports},{"older",older.size()}});
+        json list=json::array();
+        auto say=[&]{if(!list.empty())send({{"op","old"},{"id",in.id},{"files",std::exchange(list,json::array())}});};
+        for(auto& [file,where]:older){list.push_back(file);if(list.size()>=4000)say();}
+        say();
+    }
+    void sendData(const std::string& data,size_t from,size_t n){
+        std::string packet(9+n,0);packet[0]='D';
+        std::memcpy(packet.data()+1,&out.id,8);std::memcpy(packet.data()+9,data.data()+from,n);
+        sendOrdered(std::move(packet));
+    }
+    void sendCopy(uint32_t n){
+        std::string packet(13,0);packet[0]='C';
+        std::memcpy(packet.data()+1,&out.id,8);std::memcpy(packet.data()+9,&n,4);
+        sendOrdered(std::move(packet));
+        v.out.reused+=n;
+    }
+    bool theyHave(size_t file,uint64_t offset){
+        auto it=have.find(file);
+        return it!=have.end()&&offset%Block==0&&offset/Block<it->second.size()&&it->second[offset/Block];
+    }
+    // True while an answer about this block is worth waiting for: comparing is much faster than most connections.
+    bool wait(size_t file,uint64_t offset){
+        if(!olderCount||!patient||offset%Block)return false;
+        auto it=answered.find(file);
+        if(answered.size()>=olderCount&&(it==answered.end()||it->second>offset/Block)){stalled.reset();return false;}
+        if(!stalled)stalled=Clock::now();
+        if(Clock::now()-*stalled<2s)return true;
+        patient=false;return false;
+    }
+    // The next small file, whole. False while it is still being read.
+    bool sendSmall(){
+        size_t bytes=0;
+        for(size_t i=out.index;i<out.files.size()&&i<out.index+256&&bytes<16*1024*1024;++i){
+            auto& f=out.files[i];
+            if(f.folder||f.bytes>Small)continue;
+            bytes+=(size_t)f.bytes;
+            if(ahead.contains(i))continue;
+            auto task=std::make_shared<std::packaged_task<Loaded()>>([f]{return loadSmall(f);});
+            ahead.emplace(i,task->get_future());
+            readers.add((size_t)f.bytes,SIZE_MAX,[task]{(*task)();});
+        }
+        auto it=ahead.find(out.index);
+        if(it->second.wait_for(0ms)!=std::future_status::ready)return false;
+        auto l=it->second.get();ahead.erase(it);
+        if(!l.data.empty()){
+            if(theyHave(out.index,0))sendCopy((uint32_t)l.data.size());
+            else for(size_t at=0;at<l.data.size();at+=Bulk::PacketBytes)sendData(l.data,at,std::min(Bulk::PacketBytes,l.data.size()-at));
+            progress(v.out,out,l.data.size());
+        }
+        sendOrdered("J"+json{{"op","hash"},{"id",out.id},{"sha",l.sha}}.dump());
+        out.advance();
+        return true;
     }
     fs::path stagePath(const json& record){
         auto dir=path(record.at("stage").get<std::string>());
@@ -363,7 +493,13 @@ struct Peer::Impl {
     }
     void pump() {
         int ch=net->channel();
-        for(int k=0;k<64 && out.id && !out.waiting && rtcGetBufferedAmount(ch)<1024*1024;++k) {
+        if(!out.id)return;
+        if(!bulk.agreed()){
+            require(Clock::now()-bulk.since()<10s,"The other person has an older version of Crane. Update both to the newest one.");
+            return;
+        }
+        if(v.out.total-v.out.reused>=Big)bulk.want();   // while the other side is still deciding
+        for(int k=0;k<256 && out.id && !out.waiting && (out.active?bulk.room():rtcGetBufferedAmount(ch)<1024*1024);++k) {
             if(v.out.resume||v.out.checking)return;
             if(out.sent<out.manifest.size()){
                 auto slice=out.manifest.substr(out.sent,Part);
@@ -373,13 +509,16 @@ struct Peer::Impl {
             }
             if(!out.active)return;
             // Bound bytes queued ahead of the receiver's disk progress.
-            if(v.out.reports && v.out.done-v.out.confirmed>=8*1024*1024)return;
+            if(v.out.reports && v.out.done-v.out.confirmed>=Bulk::WindowBytes)return;
             if(out.index==out.files.size()){
-                send({{"op","finish"},{"id",out.id}});out.waiting=true;v.out.verifying=true;return;
+                sendOrdered("J"+json{{"op","finish"},{"id",out.id}}.dump());out.waiting=true;v.out.verifying=true;return;
             }
             v.out.current=out.index;
             auto& f=out.files[out.index];
             if(f.folder){out.advance();continue;}
+            announce.passed(out.index);
+            if(f.bytes&&wait(out.index,out.offset))return;
+            if(!out.offset&&f.bytes<=Small){if(!sendSmall())return;continue;}
             if(!reader.is_open()){
                 checkTree(f.src.parent_path());
                 require(ordinary(f.src),"Source replaced");
@@ -388,19 +527,22 @@ struct Peer::Impl {
                 if(out.offset)reader.seekg(out.offset);
                 else crypto_hash_sha256_init(&out.hash);
             }
-            auto n=(size_t)std::min<uint64_t>(Part,f.bytes-out.offset);
+            bool copy=theyHave(out.index,out.offset);
+            // Up to the next block at most, so the ones the receiver has are met at their start.
+            auto n=(size_t)std::min<uint64_t>({copy?Block:Bulk::PacketBytes,f.bytes-out.offset,Block-out.offset%Block});
             if(n){
                 std::string data(9+n,0);data[0]='D';
                 std::memcpy(data.data()+1,&out.id,8);
                 reader.read(data.data()+9,n);
                 require(reader.good(),"Source changed during transfer");
                 crypto_hash_sha256_update(&out.hash,(unsigned char*)data.data()+9,n);
-                sendPacket(ch,data);progress(v.out,out,n);
+                if(copy)sendCopy((uint32_t)n);else sendOrdered(std::move(data));
+                progress(v.out,out,n);
             }
             if(out.offset==f.bytes){
                 require(fs::last_write_time(f.src)==f.stamp && fs::file_size(f.src)==f.bytes,"Source changed");
                 reader.close();
-                send({{"op","hash"},{"id",out.id},{"sha",out.finish()}});
+                sendOrdered("J"+json{{"op","hash"},{"id",out.id},{"sha",out.finish()}}.dump());
                 out.advance();
             }
         }
@@ -413,6 +555,28 @@ struct Peer::Impl {
             in.advance();
         }
     }
+    void received(size_t n){
+        progress(v.in,in,n);
+        if(v.in.reports && (v.in.done-v.in.confirmed>=256*1024 || v.in.done==v.in.total)){
+            v.in.confirmed=v.in.done;
+            bulk.note({{"op","progress"},{"id",in.id},{"bytes",v.in.done}});
+        }
+        v.in.verifying=v.in.done==v.in.total;
+    }
+    // The sender says the next block is the same as in an older delivery here.
+    void copyBlock(const std::string& msg){
+        require(in.active&&msg.size()==13,"Invalid copy");
+        directories();
+        uint32_t n;std::memcpy(&n,msg.data()+9,4);
+        auto it=older.find(in.index);
+        require(it!=older.end()&&n&&n<=Block&&in.offset%Block==0&&n<=in.files[in.index].bytes-in.offset&&small.empty(),"Invalid copy");
+        if(!copying.is_open()||copyingFile!=in.index){copying=std::ifstream(it->second,std::ios::binary);copyingFile=in.index;}
+        std::string data(9+n,0);data[0]='D';
+        copying.seekg(in.offset);copying.read(data.data()+9,n);
+        require(copying.good()&&(uint32_t)copying.gcount()==n,"The earlier copy of a file changed during the transfer. Send it again.");
+        v.in.reused+=n;
+        writeFile(data);
+    }
     void writeFile(const std::string& msg,const json* end=nullptr) {
         require(in.active,"Unaccepted data");
         directories();
@@ -420,6 +584,20 @@ struct Peer::Impl {
         v.in.current=in.index;
         auto& f=in.files[in.index];
         auto dst=stage/path(f.rel);
+        if(!writing()&&!in.append&&!in.offset&&f.bytes<=Small||!small.empty()){
+            if(!end){
+                size_t n=msg.size()-9;
+                require(n&&n<=f.bytes-small.size(),"Unexpected byte count");
+                small.append(msg,9);
+                received(n);in.offset=0;   // the file isn't started until all of it is here
+            }else{
+                require(small.size()==f.bytes,"SHA-256 verification failed");
+                auto size=small.size();
+                writers.add(size,64*1024*1024,[dst,data=std::exchange(small,{}),sha=end->at("sha").get<std::string>()]{storeSmall(dst,data,sha);});
+                in.advance();
+            }
+            return;
+        }
         if(!writing()){
             checkTree(dst.parent_path());
 #ifdef _WIN32
@@ -449,12 +627,7 @@ struct Peer::Impl {
             }
 #endif
             crypto_hash_sha256_update(&in.hash,(const unsigned char*)msg.data()+9,n);
-            progress(v.in,in,n);
-            if(v.in.reports && (v.in.done-v.in.confirmed>=256*1024 || v.in.done==v.in.total)){
-                v.in.confirmed=v.in.done;
-                send({{"op","progress"},{"id",in.id},{"bytes",v.in.done}});
-            }
-            v.in.verifying=v.in.done==v.in.total;
+            received(n);
         } else {
             require(in.offset==f.bytes && end->at("sha")==in.finish(),"SHA-256 verification failed");
             require(closeWriter(),"Cannot close received file");
@@ -463,9 +636,15 @@ struct Peer::Impl {
             in.advance();
         }
     }
+    void processOrdered(const std::string& packet){
+        require(packet[0]=='D'||packet[0]=='C'||packet[0]=='J',"Unexpected numbered packet");
+        process(packet);
+    }
     void process(const std::string& data) {
         if(data=="P")return;
+        if(data[0]=='S'){bulk.receiveNumbered(data,[this](const std::string& p){processOrdered(p);});return;}
         if(data[0]=='m'||data[0]=='M'){
+            require(bulk.agreed(),"The other person has an older version of Crane. Update both to the newest one.");
             require(!in.id && manifest.size()+data.size()-1<=MaxManifest,"Unexpected manifest");
             manifest.append(data,1);
             if(data[0]=='m')return;
@@ -496,10 +675,10 @@ struct Peer::Impl {
             v.receivedReceipt.clear();v.notice.clear();
             lastOffer=j.id;in=std::move(j);return;
         }
-        if(data[0]=='D'){
+        if(data[0]=='D'||data[0]=='C'){
             require(data.size()>9,"Empty frame");
             uint64_t id;std::memcpy(&id,data.data()+1,8);
-            if(id==in.id && id!=0)writeFile(data);
+            if(id==in.id && id!=0){if(data[0]=='D')writeFile(data);else copyBlock(data);}
             else require(id && id<=lastOffer,"Unexpected file data");
             return;
         }
@@ -507,6 +686,7 @@ struct Peer::Impl {
         auto obj=json::parse(data.begin()+1,data.end());
         std::string op=obj.at("op");
         uint64_t id=obj.at("id");require(id!=0,"Missing transfer ID");
+        if(bulk.handle(obj))return;
         if(op=="recover"){
             auto match=matches.find(obj.at("proof").get<std::string>());
             if(match!=matches.end()&&!out.id){
@@ -526,12 +706,39 @@ struct Peer::Impl {
             }
             return;
         }
+        if(op=="old"){
+            if(id!=out.id||!out.active)return;
+            for(auto& x:obj.at("files")){
+                auto i=x.get<size_t>();require(i<out.files.size()&&!out.files[i].folder,"Invalid file number");
+                if(answered.emplace(i,0).second)announce.add(out.id,i,out.files[i].src);
+            }
+            stalled.reset();
+            return;
+        }
+        if(op=="blocks"){
+            if(id!=in.id||!in.active)return;
+            auto it=older.find(obj.at("file").get<size_t>());
+            auto sums=obj.at("list").get<std::vector<std::string>>();
+            require(it!=older.end()&&sums.size()<=64&&!sums.empty(),"Invalid block list");
+            match.add(in.id,it->first,it->second,obj.at("from").get<uint64_t>(),std::move(sums));
+            return;
+        }
+        if(op=="have"){
+            if(id!=out.id||!out.active)return;
+            auto i=obj.at("file").get<size_t>();require(i<out.files.size(),"Invalid file number");
+            auto& blocks=have[i];blocks.resize((size_t)((out.files[i].bytes+Block-1)/Block));
+            auto it=answered.find(i);require(it!=answered.end(),"Unexpected block list");
+            it->second=std::max(it->second,obj.at("to").get<uint64_t>());stalled.reset();
+            for(auto& x:obj.at("list")){auto n=x.get<size_t>();require(n<blocks.size(),"Invalid block number");blocks[n]=true;}
+            return;
+        }
         if(op=="progress"){
             if(id!=out.id)return;
             uint64_t bytes=obj.at("bytes");
-            require(v.out.reports && bytes>=v.out.confirmed && bytes<=v.out.done,"Invalid transfer progress");
+            require(v.out.reports && bytes<=v.out.done,"Invalid transfer progress");
+            if(bytes<=v.out.confirmed)return;   // said again after a lost connection
             v.out.confirmed=bytes;
-            v.out.speed=(bytes-v.out.reused)/std::max(0.01,std::chrono::duration<double>(Clock::now()-out.start).count());
+            v.out.speed=(bytes-std::min(bytes,v.out.reused))/std::max(0.01,std::chrono::duration<double>(Clock::now()-out.start).count());
         }else if(op=="accept"||op=="decline"||op=="commit"){
             if(id!=out.id||v.out.resume)return;
             if(op=="accept"){
@@ -553,6 +760,7 @@ struct Peer::Impl {
                 }
                 out.active=true;out.start=Clock::now();v.out.pending=false;
                 v.out.reports=obj.value("progress",false);
+                olderCount=std::min(obj.value("older",size_t(0)),out.files.size());
             } else {
                 if(op=="commit"){
                     require(out.waiting,"Premature receipt");
@@ -572,28 +780,35 @@ struct Peer::Impl {
             else {
                 require(op=="finish" && in.active,"Unexpected end");
                 directories();
-                require(in.index==in.files.size(),"Incomplete batch");
-                checkTree(stage);
-#ifdef _WIN32
-                require(SetFileAttributesW(stage.c_str(),FILE_ATTRIBUTE_NORMAL) &&
-                        MoveFileExW(stage.c_str(),final.c_str(),MOVEFILE_WRITE_THROUGH),"Cannot publish files");
-#elif defined(__APPLE__)
-                require(renamex_np(stage.c_str(),final.c_str(),RENAME_EXCL)==0,"Cannot publish files");
-#else
-                require(renameat2(AT_FDCWD,stage.c_str(),AT_FDCWD,final.c_str(),RENAME_NOREPLACE)==0,"Cannot publish files");
-#endif
-                stage.clear(); v.received=final;v.receivedReceipt=v.in.title;v.notice="Received and verified";
-                discard();send({{"op","commit"},{"id",id}});
+                require(in.index==in.files.size()&&small.empty(),"Incomplete batch");
+                finishing=true;   // once the small files are written: tick()
             }
         }
     }
+    void publish(){
+        finishing=false;auto id=in.id;
+        copying=std::ifstream();match.reset();
+        checkTree(stage);
+#ifdef _WIN32
+        require(SetFileAttributesW(stage.c_str(),FILE_ATTRIBUTE_NORMAL) &&
+                MoveFileExW(stage.c_str(),final.c_str(),MOVEFILE_WRITE_THROUGH),"Cannot publish files");
+#elif defined(__APPLE__)
+        require(renamex_np(stage.c_str(),final.c_str(),RENAME_EXCL)==0,"Cannot publish files");
+#else
+        require(renameat2(AT_FDCWD,stage.c_str(),AT_FDCWD,final.c_str(),RENAME_NOREPLACE)==0,"Cannot publish files");
+#endif
+        stage.clear(); v.received=final;v.receivedReceipt=v.in.title;v.notice="Received and verified";
+        discard();send({{"op","commit"},{"id",id}});
+    }
     void tick(){
+        moved=false;
         if(!net)return;
         bool connected=v.phase==View::Online;
         net->tick();
         if(v.phase!=View::Online)return;
         if(!connected){
             lastRx=ping=Clock::now();
+            bulk.start(net->channel(),ice,net->host(),[this](json j){send(std::move(j));});
             if(!v.resumeSession.empty()){
                 for(auto& ticket:store.tickets(false))matches.emplace(proof(ticket,v.resumeSession),ticket);
                 for(auto& ticket:store.tickets(true)){
@@ -603,11 +818,19 @@ struct Peer::Impl {
             }
         }
         for(int k=0;k<128;++k){
-            auto data=receive(net->channel(),16384);if(data.empty())break;
-            lastRx=Clock::now();process(data);
+            auto data=receive(net->channel(),65536);if(data.empty())break;
+            lastRx=Clock::now();moved=true;process(data);
         }
+        if(bulk.tick([this](const std::string& p){processOrdered(p);},[this](const std::string& p){process(p);})){lastRx=Clock::now();moved=true;}
+        if(bulk.dropped()&&in.active&&v.in.reports)send({{"op","progress"},{"id",in.id},{"bytes",v.in.done}});
+        v.fast=bulk.fast();
         if(Clock::now()-ping>5s){sendPacket(net->channel(),"P");ping=Clock::now();}
         require(Clock::now()-lastRx<45s,"Peer timed out");
+        for(auto& m:announce.take())bulk.note(m);
+        for(auto& m:match.take())bulk.note(m);
+        match.passed(in.index);
+        writers.check();
+        if(finishing&&writers.done()){writers.check();publish();}
         if(v.in.checking)verifySaved(true);
         if(v.out.checking)verifySaved(false);
         pump();
@@ -617,10 +840,11 @@ Peer::Peer(fs::path home):p(std::make_unique<Impl>(std::move(home),view)){}
 Peer::~Peer(){p.reset();}
 void Peer::start(Config cfg,std::string invite){
     close();
+    p->ice=cfg.ice;
     p->net=std::make_unique<Tunnel>(cfg,invite,view);
 }
 void Peer::close(){
-    p->net.reset();p->pause();p->manifest.clear();p->lastOffer=0;
+    p->bulk.reset();p->net.reset();p->pause();p->manifest.clear();p->lastOffer=0;
     auto last=view.received;view={};view.received=last;
 }
 void Peer::approve(){p->net->approve();}
@@ -629,7 +853,7 @@ void Peer::offer(Paths sources){p->offer(std::move(sources));}
 void Peer::accept(fs::path dest){p->accept(std::move(dest));}
 void Peer::resume(bool incoming){p->resume(incoming);}
 void Peer::cancel(bool incoming){p->cancel(incoming);}
-void Peer::tick(){
+bool Peer::tick(){
     try{
         p->tick();
         auto opaque=[](const std::string& ticket){
@@ -643,5 +867,6 @@ void Peer::tick(){
         if(view.out)view.out.ref=opaque(p->out.ticket);
     }
     catch(const std::exception& e){close();view.error=e.what();}
+    return p->moved;
 }
 }

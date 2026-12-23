@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <mmsystem.h>
 #else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <cstdlib>
 #include "crane.hpp"
+#include "quic.hpp"
 #include "mailbox.hpp"
 #include "json.hpp"
 #include <mutex>
@@ -426,6 +428,7 @@ struct Tunnel::Impl {
                 "This reply code was made for a different invitation");
         return plain;
     }
+    static std::string routed(std::string sdp){return routeForTest?routeForTest(std::move(sdp)):sdp;}
     rtcConfiguration rtcConfig(){
         rtcConfiguration c{}; c.disableAutoNegotiation=true; c.maxMessageSize=65536;
         return c;
@@ -530,7 +533,7 @@ struct Tunnel::Impl {
         // client, its handshake would start against a host that cannot take part yet, and a rebuilt joiner
         // would then meet a stale handshake. As the server it waits until the host, holding the reply, starts.
         auto offer=remote; offer.setup=1;
-        require(rtcSetRemoteDescription(pc,toSdp(offer).c_str(),"offer")>=0,"Invalid invite");
+        require(rtcSetRemoteDescription(pc,routed(toSdp(offer)).c_str(),"offer")>=0,"Invalid invite");
         rtcLocalDescriptionInit init{self->ufrag.c_str(),self->pwd.c_str()};
         require(rtcSetLocalDescriptionEx(pc,"answer",&init)>=0,"Cannot negotiate WebRTC");
     }
@@ -623,8 +626,12 @@ struct Tunnel::Impl {
             }
         }
         if(answerSent&&mail){
-            if(mail->conflict())throw std::runtime_error("This code was already used by someone else. Ask for a new one.");
-            if(auto why=mail->failure();!why.empty()){   // fall back to a pasted reply
+            if(mail->conflict()){
+                // On the same network the host can have this reply already: it then closes the mailbox before the copy
+                // sent there arrives. That refusal says nothing, and the deadline covers a host that took someone else.
+                if(!sent)throw std::runtime_error("This code was already used by someone else. Ask for a new one.");
+                mail.reset();answerSent=false;
+            }else if(auto why=mail->failure();!why.empty()){   // fall back to a pasted reply
                 mail.reset();answerSent=false;v.automatic=false;
                 v.reply=b64(replyBytes);v.notice=why+". Send the reply code to "+v.peer+" instead.";
             }
@@ -711,7 +718,7 @@ struct Tunnel::Impl {
     void approve(){
         require(v.phase==View::Approval,"No pending join");
         if(!direct){setup();return;}
-        require(rtcSetRemoteDescription(pc,toSdp(remote).c_str(),"answer")>=0,"Invalid answer");
+        require(rtcSetRemoteDescription(pc,routed(toSdp(remote)).c_str(),"answer")>=0,"Invalid answer");
         v.phase=View::Connecting; since=Clock::now();
     }
     void answer(const std::string& reply){
@@ -775,6 +782,13 @@ struct Tunnel::Impl {
         } else throw std::runtime_error("Unexpected handshake");
     }
 };
+void FastTimer::set(bool want){
+    if(want==on)return;
+    on=want;
+#ifdef _WIN32
+    if(on)timeBeginPeriod(1);else timeEndPeriod(1);
+#endif
+}
 Tunnel::Tunnel(Config cfg,std::string code,View& v):p(std::make_unique<Impl>(cfg,v)){p->init(code);}
 Tunnel::~Tunnel()=default;
 void Tunnel::approve(){p->approve();}

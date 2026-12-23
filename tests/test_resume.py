@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (delivery / "folder/data.bin").read_bytes() == data
     assert (delivery / "first.txt").read_bytes() == b"first"
     for mode in ["deny", "deny-send", "damaged"]:
+        (folder / "data.bin").write_bytes(os.urandom(len(data)))   # the delivered one would be reused, too fast to interrupt
         run("interrupt", 42)
         if mode == "damaged":
             partial, = (root / "dest").glob(".crane-part-*")

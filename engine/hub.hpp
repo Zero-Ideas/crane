@@ -90,7 +90,7 @@ private:
 
     template<class F> auto run(F f) -> decltype(f());
     void loop();
-    void step();
+    bool step();   // true when data moved
     Session* find(const SessionId& id);
     size_t activeCount() const;   // moving bytes
     size_t laneCount() const;     // offered or moving. A lane is held from offer to completion

@@ -3,6 +3,7 @@
 #include <fstream>
 #include <thread>
 #include <future>
+#include <source_location>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -106,7 +107,8 @@ static void recovery(const fs::path& base,std::string mode){
             a.tick();b.tick();
             require(a.view.error.empty(),a.view.error.c_str());
             require(b.view.error.empty(),b.view.error.c_str());
-            require(Clock::now()<limit,"resume timed out");
+            require(Clock::now()<limit,("resume timed out: received "+std::to_string(b.view.in.done)+"/"+std::to_string(b.view.in.total)+", reused "+
+                    std::to_string(b.view.in.reused)+", sender \""+a.view.notice+"\", receiver \""+b.view.notice+"\"").c_str());
             std::this_thread::sleep_for(1ms);
         }
     };
@@ -213,6 +215,19 @@ static void replyCodes(const fs::path& base,bool slowHost=false,std::string ice=
     a.offer({base/"reply.txt"});wait([&]{return b.view.in.pending;},20s);
     b.accept(base/"replied");wait([&]{return !a.view.out&&!b.view.in;},20s);
     require(fs::exists(b.view.received/"reply.txt"),"reply-code transfer");
+    if(!ice.empty()){   // the fast connection has to find its own way with the same server
+        auto big=base/"big.bin";
+        std::ofstream(big,std::ios::binary).put(1);fs::resize_file(big,64*1024*1024);
+        auto before=b.view.received;bool fast=false;
+        a.offer({big});wait([&]{return b.view.in.pending;},20s);
+        auto asked=Clock::now();
+        for(;!a.view.fast&&Clock::now()-asked<15s;std::this_thread::sleep_for(1ms)){a.tick();b.tick();}
+        std::cout<<"Fast connection after "<<std::chrono::duration<double>(Clock::now()-asked).count()<<" s: "<<a.view.fast<<std::endl;
+        b.accept(base/"replied");wait([&]{fast|=a.view.fast;return b.view.received!=before&&!a.view.out;},40s);
+        fs::remove(big);
+        require(fast,"the file did not go over the fast connection");
+        std::cout<<"Fast connection through "<<ice<<" OK"<<std::endl;
+    }
     std::cout<<"Reply code connection "<<(slowHost?"after ICE timeout ":"")<<"OK ("<<invite.size()<<" + "<<reply.size()<<" characters)"<<std::endl;
 }
 
@@ -257,6 +272,30 @@ static void shortCodes(const fs::path& base){
     std::cout<<"Short code connection OK ("<<code<<"), used and unknown codes refused"<<std::endl;
 }
 
+// One host, one joiner, and an approval that takes a while, so whatever the meeting point says arrives before it.
+static void onlyJoiner(const std::string& address){
+    auto home=fs::canonical(fs::temp_directory_path())/("CraneJoiner-"+std::to_string(randombytes_random()));
+    Peer a(home/"a"),b(home/"b");
+    auto run=[&](auto pred,const char* what){
+        for(auto until=Clock::now()+20s;!pred();std::this_thread::sleep_for(2ms)){
+            a.tick();b.tick();
+            require(a.view.error.empty(),("A: "+a.view.error).c_str());
+            require(b.view.error.empty(),("B: "+b.view.error).c_str());
+            require(Clock::now()<until,what);
+        }
+    };
+    a.start({"Alice","","",address});
+    run([&]{return a.view.phase==View::Waiting;},"no code");
+    b.start({"Bob"},a.view.code);
+    run([&]{return a.view.phase==View::Approval;},"no reply");
+    auto thinking=Clock::now()+3s;
+    run([&]{return Clock::now()>thinking;},"");
+    require(b.view.reply.empty(),"joiner was asked to paste a reply");
+    a.approve();
+    run([&]{return a.view.phase==View::Online&&b.view.phase==View::Online;},"did not connect");
+    std::cout<<"Only joiner OK ("<<address<<")"<<std::endl;
+}
+
 int main(int argc,char** argv){
     if(sodium_init()<0)return 1;
     rtcInitLogger(RTC_LOG_ERROR,nullptr);rtcPreload();
@@ -280,6 +319,7 @@ int main(int argc,char** argv){
             std::ofstream(base/"reply.txt")<<"hello";
             replyCodes(base,false,DefaultIce);rtcCleanup();return 0;
         }
+        if(argc==3&&std::string(argv[1])=="--only-joiner"){onlyJoiner(argv[2]);rtcCleanup();return 0;}
         if(argc>1 && std::string(argv[1])=="--guest"){
             auto rc=guestProcess();rtcCleanup();return rc;
         }
@@ -299,14 +339,18 @@ int main(int argc,char** argv){
         std::ofstream(base/"reply.txt")<<"hello";
         Config host{"Alice",argc>1?argv[1]:"","","127.0.0.1"},guest{"Bob",host.broker};
         Peer a(base/"a"),b(base/"b");
-        auto wait=[&](auto pred){
+        auto wait=[&](auto pred,std::source_location at=std::source_location::current()){
             auto deadline=Clock::now()+25s;
             for(;;){
                 a.tick();b.tick();
                 if(!a.view.error.empty())throw std::runtime_error("A: "+a.view.error);
                 if(!b.view.error.empty())throw std::runtime_error("B: "+b.view.error);
                 if(pred())return;
-                require(Clock::now()<deadline,"timed out");
+                if(Clock::now()>=deadline){
+                    auto state=[](const View& v){return " in "+std::to_string(v.in.done)+"/"+std::to_string(v.in.total)+", out "+std::to_string(v.out.confirmed)+"/"+
+                        std::to_string(v.out.total)+", \""+v.notice+"\"";};
+                    throw std::runtime_error("timed out at line "+std::to_string(at.line())+": A"+state(a.view)+"; B"+state(b.view));
+                }
                 std::this_thread::sleep_for(1ms);
             }
         };
@@ -370,9 +414,13 @@ int main(int argc,char** argv){
         }
         a.offer({file});wait([&]{return b.view.in.pending;});
         b.cancel(true);wait([&]{return !a.view.out;});
-        a.offer({file});wait([&]{return b.view.in.pending;});
+        auto large=base/"large.bin";   // more than can be on its way at once, so cancelling always lands in the middle
+        std::ofstream(large,std::ios::binary).put(0);fs::resize_file(large,96*1024*1024);
+        auto before=b.view.received;
+        a.offer({large});wait([&]{return b.view.in.pending;});
         b.accept();wait([&]{return b.view.in.done>0;});
         b.cancel(true);wait([&]{return !a.view.out;});
+        require(a.view.notice=="Peer declined or cancelled"&&b.view.received==before,"cancelled transfer was kept");
         a.close();
         for(int i=0;i<5000 && b.view.phase!=View::Idle;i++){b.tick();std::this_thread::sleep_for(1ms);}
         require(b.view.phase==View::Idle && fs::exists(received/"zero"),"disconnect or retention failed");

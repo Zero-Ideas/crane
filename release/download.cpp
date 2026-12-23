@@ -97,11 +97,20 @@ StageResult Stager::stage(const Descriptor& d, const std::atomic<bool>* cancel) 
 
     std::fstream out(part, std::ios::binary | std::ios::in | std::ios::out);
     if (!out) throw Error(Err::Storage, "cannot open the staging file");
+    // Missing chunks beside each other are asked for together, up to a few MB, so little time goes into asking.
+    constexpr uint64_t Together = 4u << 20;
+    std::vector<TargetSource::Range> ranges;
     for (size_t i = 0; i < chunks; ++i) {
         if (have[i]) continue;
-        if (cancel && cancel->load()) throw Error(Err::Budget, "cancelled");
         uint64_t off = i * chunkSize, len = std::min<uint64_t>(chunkSize, (uint64_t)d.length - off);
-        auto bytes = source.readRange(d.path, off, len);
+        if (!ranges.empty() && ranges.back().offset + ranges.back().length == off && ranges.back().length + len <= Together) ranges.back().length += len;
+        else ranges.push_back({off, len});
+    }
+    if (cancel && cancel->load()) throw Error(Err::Budget, "cancelled");
+    source.readRanges(d.path, ranges, chunkSize, [&](uint64_t off, std::string bytes) {
+        if (cancel && cancel->load()) throw Error(Err::Budget, "cancelled");
+        size_t i = size_t(off / chunkSize);
+        uint64_t len = std::min<uint64_t>(chunkSize, (uint64_t)d.length - off);
         if (bytes.size() != len) throw Error(Err::LengthOrHash, "a range came back with the wrong length");
         auto want = map.sha256.empty() ? d.sha256 : map.sha256[i];
         if (hashOf(bytes) != want) throw Error(Err::LengthOrHash, "a range failed verification and was discarded");   // never written
@@ -111,7 +120,7 @@ StageResult Stager::stage(const Descriptor& d, const std::atomic<bool>* cancel) 
         if (!out) throw Error(Err::Storage, "cannot write the staging file (disk full?)");
         result.fetchedBytes += len;
         reportDownloaded(len);
-    }
+    });
     out.close();
     repo.verify(d, part);                                            // the whole file, not just its pieces
     repo.revalidate(d);                                              // trust may have moved during a long download

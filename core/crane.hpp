@@ -31,6 +31,7 @@ struct View {
     std::string reply;   // a joiner's reply code for the host, when no local path delivered it
     bool automatic=false;   // the code is short and the reply travels by itself through the meeting point
     std::string via;     // how the invitation travels: "direct" (codes only) or "broker"
+    bool fast=false;    // files travel over QUIC right now (net/bulk.hpp)
     std::string publicAddress;   // the address the STUN server reported for this side, if any
     std::string resumeSession;
     std::string sentReceipt, receivedReceipt;
@@ -90,6 +91,9 @@ public:
     void accept(fs::path destination={});
     void resume(bool incoming);
     void cancel(bool incoming);
-    void tick();
+    // True when data moved, so the caller should come back at once instead of resting.
+    bool tick();
 };
+// While one exists, short waits are short: Windows otherwise rounds a 1 ms wait up to about 15 ms.
+class FastTimer { bool on=false; public: void set(bool want); ~FastTimer(){set(false);} };
 }

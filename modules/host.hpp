@@ -49,9 +49,9 @@ inline std::string fileName(const Bundled& b){
 // Which feature serves a launcher command. Empty: the launcher handles it itself.
 inline std::string ownerOf(const std::string& cmd){
     if(cmd.starts_with("network-"))return "networks";
-    for(auto s:{"github-export","publish-native","validate","build","publish","test","preview","init","promote","withdraw"})
+    for(auto s:{"github-export","publish-native","validate","build","publish","test","preview","init","promote","withdraw","studio-projects","studio-save","studio-remove","studio-publish"})
         if(cmd==s)return "studio";
-    for(auto s:{"refresh-subscriptions","unsubscribe","list","launch","verify","uninstall","activate","review","subscribe","install","updates"})
+    for(auto s:{"refresh-subscriptions","unsubscribe","list","launch","verify","uninstall","activate","review","subscribe","install","updates","published","shortcuts"})
         if(cmd==s)return "packages";
     return {};
 }

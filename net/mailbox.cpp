@@ -75,6 +75,11 @@ void Mailbox::put(const std::string& slot,std::string data){
         std::string why;
         for(int attempt=0;attempt<3&&!s->cancel;++attempt){
             auto r=request("PUT",url,&data,20,s->cancel);
+            if(attempt&&(r.status==409||r.status==410)){
+                // An earlier try may have been stored and only its response lost: it is still there, or already collected.
+                auto there=request("GET",url,nullptr,20,s->cancel);
+                if(there.status==410||(there.status==200&&there.body==data))r.status=201;
+            }
             std::lock_guard l(s->m);
             if(r.status==201){s->posted=true;return;}
             if(r.status==409||r.status==410){s->conflict=true;s->failure="This code was already used.";return;}

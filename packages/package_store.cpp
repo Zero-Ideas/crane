@@ -76,6 +76,8 @@ long selfPid() {
 #endif
 }
 
+// Signed names are UTF-8. A narrow fs::path would read them in the system code page on Windows.
+std::string utf8Of(const fs::path& p) { auto u = p.generic_u8string(); return {(const char*)u.data(), u.size()}; }
 using FileMap = std::map<std::string, std::pair<uint64_t, std::string>>;
 FileMap listFiles(const fs::path& dir) {
     FileMap out;
@@ -85,7 +87,7 @@ FileMap listFiles(const fs::path& dir) {
         if (linkLike(it->path())) bad("links are not allowed in an installed version: " + it->path().string());
         if (it->is_directory(ec)) continue;
         if (!it->is_regular_file(ec)) bad("special file in an installed version: " + it->path().string());
-        out[fs::relative(it->path(), dir).generic_string()] = {(uint64_t)it->file_size(ec), sha256File(it->path())};
+        out[utf8Of(it->path().lexically_relative(dir))] = {(uint64_t)it->file_size(ec), sha256File(it->path())};
     }
     return out;
 }
@@ -99,8 +101,8 @@ FileMap stage(const Package& pkg, const Payload& payload, const fs::path& tmp) {
         if (payload.inventory.size() != 1) bad("a single-file payload needs exactly one signed inventory entry");
         auto& want = payload.inventory[0];
         crane::release::validateInventory({{want.path, want.size, false, false}});
-        fs::create_directories((tmp / fs::path(want.path)).parent_path(), ec);
-        fs::copy_file(payload.file, tmp / fs::path(want.path), fs::copy_options::none, ec);
+        fs::create_directories((tmp / fs::u8path(want.path)).parent_path(), ec);
+        fs::copy_file(payload.file, tmp / fs::u8path(want.path), fs::copy_options::none, ec);
         if (ec) storage("cannot copy the payload: " + ec.message());
     } else {
         if (payload.inventory.empty()) bad("an archive needs a signed inventory");
@@ -245,7 +247,70 @@ fs::path PackageStore::slotDir(const PackageId& id) const {
 fs::path PackageStore::leaseDir(const PackageId& id) const { slotDir(id); return root_ / "leases" / id.key(); }
 fs::path PackageStore::versionDir(const PackageId& id, const std::string& version) const {
     if (version.empty() || version.size() > 96 || version.find_first_of("/\\") != std::string::npos || version[0] == '.') bad("unusable version");
-    return slotDir(id) / "versions" / version;
+    return versionsDir(id) / version;
+}
+
+// ---- install folders a person chose ------------------------------------------------
+namespace {
+constexpr const char* LocationFile = "location.json";
+constexpr const char* FolderMarker = ".crane-app.json";
+fs::path cleanFolder(const fs::path& p) {
+    auto n = fs::absolute(p).lexically_normal();
+    return n.has_filename() ? n : n.parent_path();
+}
+bool within(const fs::path& inner, const fs::path& outer) {
+    std::error_code ec;
+    auto rel = fs::weakly_canonical(inner, ec).lexically_relative(fs::weakly_canonical(outer, ec));
+    return !rel.empty() && *rel.begin() != "..";
+}
+}
+std::optional<fs::path> PackageStore::location(const PackageId& id) const {
+    std::error_code ec;
+    auto file = slotDir(id) / LocationFile;
+    if (!fs::exists(file, ec)) return std::nullopt;
+    std::ifstream in(file, std::ios::binary);
+    auto doc = json::parse(in, nullptr, false);
+    auto text = doc.is_object() ? doc.value("folder", std::string()) : std::string();
+    auto folder = fs::u8path(text);
+    if (text.empty() || !folder.is_absolute()) storage("the install location is unreadable: " + file.string());
+    return folder;
+}
+fs::path PackageStore::versionsDir(const PackageId& id) const {
+    auto folder = location(id);
+    return (folder ? *folder : slotDir(id)) / "versions";
+}
+bool PackageStore::ownsFolder(const PackageId& id, const fs::path& folder) const {
+    std::ifstream in(folder / FolderMarker, std::ios::binary);
+    auto doc = in ? json::parse(in, nullptr, false) : json();
+    return doc.is_object() && doc.value("app", "") == id.key() && doc.value("store", "") == utf8Of(cleanFolder(root_));
+}
+void PackageStore::claimFolder(const PackageId& id, const fs::path& folder) {
+    std::error_code ec;
+    if (!folder.has_relative_path()) throw Error(Err::Unsupported, "choose a folder, not a whole drive");
+    if (within(folder, root_) || within(root_, folder)) throw Error(Err::Unsupported, "choose a folder outside Crane's own data");
+    if (linkLike(folder)) throw Error(Err::Unsupported, "the install folder must not be a link");
+    if (fs::exists(folder, ec)) {
+        if (!fs::is_directory(folder, ec)) throw Error(Err::Unsupported, "the install folder is a file: " + utf8Of(folder));
+        if (!fs::is_empty(folder, ec) && !ownsFolder(id, folder))
+            throw Error(Err::Unsupported, "the install folder already has other files in it. Choose a new or empty folder: " + utf8Of(folder));
+    }
+    fs::create_directories(folder, ec);
+    if (ec) storage("cannot create the install folder " + utf8Of(folder) + ": " + ec.message());
+    writeAtomic(folder / FolderMarker, json{{"app", id.key()}, {"store", utf8Of(cleanFolder(root_))}}.dump(2));
+    writeAtomic(slotDir(id) / LocationFile, json{{"folder", utf8Of(folder)}}.dump(2));
+}
+// Forgets the chosen folder and deletes only what Crane put there. Files somebody added beside it stay.
+void PackageStore::releaseFolder(const PackageId& id) {
+    auto folder = location(id);
+    if (!folder) return;
+    std::error_code ec;
+    if (ownsFolder(id, *folder)) {
+        fs::remove_all(*folder / "versions", ec);
+        if (fs::exists(*folder / "versions", ec)) storage("some files in " + utf8Of(*folder) + " are in use. Close them and try again");
+        fs::remove(*folder / FolderMarker, ec);
+        fs::remove(*folder, ec);                       // refused, as wanted, when anything else is in it
+    }
+    fs::remove(slotDir(id) / LocationFile, ec);
 }
 
 void PackageStore::writeAtomic(const fs::path& file, const std::string& bytes) {
@@ -369,18 +434,33 @@ Activation PackageStore::publish(const PackageId& id, const Receipt& next, const
     // keep the version we just left for rollback. Everything older goes
     std::set<std::string> keep{r.version};
     if (current) keep.insert(current->version);
-    for (auto& e : fs::directory_iterator(slot / "versions", ec)) {
+    for (auto& e : fs::directory_iterator(versionsDir(id), ec)) {
         auto name = e.path().filename().string();
         if (!keep.count(name) && name.rfind(".tmp-", 0) != 0) fs::remove_all(e.path(), ec);
     }
     return Activation::Active;
 }
 
-Activation PackageStore::install(const PackageId& id, const Package& pkg, const Payload& payload, const std::function<void()>& authorize) {
+Activation PackageStore::install(const PackageId& id, const Package& pkg, const Payload& payload, const std::function<void()>& authorize, const fs::path& folder) {
     if (pkg.kind != "portable" && pkg.kind != "archive") throw Error(Err::Unsupported, "this install kind is not available yet: " + pkg.kind);
     auto slot = slotDir(id);
-    auto versions = slot / "versions";
     std::error_code ec;
+    fs::create_directories(slot, ec);
+    bool claimed = false;
+    if (receipt(id)) {
+        auto at = location(id);
+        if (!folder.empty() && cleanFolder(folder) != (at ? cleanFolder(*at) : fs::path()))
+            throw Error(Err::Repository, "this is already installed in another folder. Remove it first to choose a new one");
+        if (at && !ownsFolder(id, *at)) storage("the install folder is not available: " + utf8Of(*at) + ". Reconnect its drive, or remove the application and install it again");
+    } else {
+        releaseFolder(id);                             // left by an install that never finished
+        if (!folder.empty()) { claimFolder(id, cleanFolder(folder)); claimed = true; }
+    }
+    struct Unclaim {                                   // a failed first install leaves nothing behind
+        PackageStore& store; const PackageId& id; bool& on;
+        ~Unclaim() { if (on) try { if (!store.receipt(id)) store.releaseFolder(id); } catch (...) {} }
+    } unclaim{*this, id, claimed};
+    auto versions = versionsDir(id);
     fs::create_directories(versions, ec);
     fs::create_directories(slot / "data", ec);
     if (ec) storage("cannot create the install folder");
@@ -388,7 +468,7 @@ Activation PackageStore::install(const PackageId& id, const Package& pkg, const 
     uint64_t needed = 0;
     for (auto& f : payload.inventory) needed += f.size;
     std::error_code sp;
-    auto space = fs::space(root_, sp);
+    auto space = fs::space(versions, sp);
     if (!sp && space.available < needed + reserveMargin) throw Error(Err::Budget, "there is not enough free space to install this");
 
     auto tmp = versions / (".tmp-" + randomId());
@@ -434,7 +514,7 @@ Activation PackageStore::activatePending(const PackageId& id) {
     fs::remove(slot / "pending.json", ec);
     std::set<std::string> keep{r.version};
     if (current) keep.insert(current->version);
-    for (auto& e : fs::directory_iterator(slot / "versions", ec)) {
+    for (auto& e : fs::directory_iterator(versionsDir(id), ec)) {
         auto name = e.path().filename().string();
         if (!keep.count(name) && name.rfind(".tmp-", 0) != 0) fs::remove_all(e.path(), ec);
     }
@@ -506,7 +586,7 @@ fs::path PackageStore::entryPath(const PackageId& id) const {
     verify(id);
     auto r = receipt(id);
     if (r->entry.empty()) throw Error(Err::Repository, "this package has no entry file");
-    return versionDir(id, r->version) / fs::path(r->entry);
+    return versionDir(id, r->version) / fs::u8path(r->entry);
 }
 
 RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const Payload& clean, bool replaceEdits) {
@@ -524,13 +604,13 @@ RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const
     }
     if (report.restored.empty() && report.keptModified.empty() && actual.size() == r->files.size()) return report;
 
-    auto tmp = slotDir(id) / "versions" / (".tmp-" + randomId());
+    auto tmp = versionsDir(id) / (".tmp-" + randomId());
     fs::create_directories(tmp, ec);
     try {
         auto fresh = stage(pkg, clean, tmp);
         if (fresh != r->files) throw Error(Err::Repository, "the clean copy is not the installed version");
         if (replaceEdits) {                                            // a clean copy replaces the folder. Data lives elsewhere
-            auto old = slotDir(id) / "versions" / (".old-" + randomId());
+            auto old = versionsDir(id) / (".old-" + randomId());
             if (fs::exists(dir, ec)) fs::rename(dir, old, ec);
             if (ec) storage("cannot set the damaged copy aside: " + ec.message());
             fs::rename(tmp, dir, ec);
@@ -538,7 +618,7 @@ RepairReport PackageStore::repair(const PackageId& id, const Package& pkg, const
             fs::remove_all(old, ec);
         } else {                                                       // restore only what is missing and keep what the user changed
             for (auto& path : report.restored) {
-                auto from = tmp / fs::path(path), to = dir / fs::path(path);
+                auto from = tmp / fs::u8path(path), to = dir / fs::u8path(path);
                 fs::create_directories(to.parent_path(), ec);
                 fs::copy_file(from, to, fs::copy_options::none, ec);
                 if (ec) storage("cannot restore " + path);
@@ -554,6 +634,7 @@ void PackageStore::uninstall(const PackageId& id, bool removeData) {
     auto guard = lockSlot(id);
     if (liveLeases(id) > 0) throw Error(Err::Repository, "close the application before removing it");
     std::error_code ec;
+    releaseFolder(id);
     fs::remove_all(slot / "versions", ec);
     fs::remove(slot / "receipt.json", ec);
     fs::remove(slot / "pending.json", ec);
@@ -677,6 +758,7 @@ MoveReport PackageStore::moveFrom(const fs::path& other) {
         auto label = appId.key();
         try {
             auto r = src.receipt(appId);
+            if (src.location(appId)) { report.refused.push_back(label + ": it is in a folder you chose, so it stays there"); continue; }
             if (listFiles(src.versionDir(appId, r->version)) != r->files) { report.refused.push_back(label + ": files differ from the receipt"); continue; }
             if (fs::exists(slotDir(appId), ec)) { report.refused.push_back(label + ": already installed here"); continue; }
             if (src.liveLeases(appId) > 0) { report.refused.push_back(label + ": close the application before moving it"); continue; }   // wait for process exit
@@ -809,7 +891,7 @@ CacheReport PackageStore::cleanCache() {
         auto p = pending(id);
         std::set<std::string> keep{r->version};
         if (p) keep.insert(p->version);
-        for (auto& e : fs::directory_iterator(slot / "versions", ec)) {
+        for (auto& e : fs::directory_iterator(versionsDir(id), ec)) {
             auto n = e.path().filename().string();
             if (n.rfind(".tmp-", 0) == 0 || n.rfind(".old-", 0) == 0) drop(e.path());
         }

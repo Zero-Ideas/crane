@@ -74,7 +74,7 @@ struct Opened {
         :Opened(where,tuf::Anchor{read(anchorFile)},trust){}
     Opened(const std::string& where,tuf::Anchor trusted,const fs::path& trust)
         :location(where),anchor(std::move(trusted)),root(tuf::identityOf(anchor)),
-         online(where.starts_with("https://")||where.starts_with("github:")),
+         online(where.starts_with("https://")||where.starts_with("github:")||where.starts_with("http://127.0.0.1:")),
          directory(online?fs::path{}:fs::absolute(fs::u8path(where))),
          local(directory/"metadata"),blobs(directory/"targets"),
          remote(online?std::make_unique<release::Https>(where):nullptr),

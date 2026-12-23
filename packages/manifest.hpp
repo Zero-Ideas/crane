@@ -42,6 +42,9 @@ struct Package {
     std::vector<Profile> profiles;
     std::string defaultProfile;
     bool launchable = false;
+    std::string folder;                                   // the install folder name the publisher suggests. The person installing decides
 };
+// One plain folder name that is safe on every platform: no separators, reserved names or trailing dots.
+bool folderName(const std::string& s);
 Package read(const Node& valid);                // call only after validate()
 }

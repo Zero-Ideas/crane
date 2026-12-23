@@ -29,24 +29,29 @@ int main(int argc,char** argv){
     Listener server(argc>1?(uint16_t)std::stoi(argv[1]):8791,"127.0.0.1");
     std::cout<<"Crane signaling on 127.0.0.1:"<<server.port()<<std::endl;
     std::map<std::string,Room> rooms;
+    std::vector<std::pair<int,Clock::time_point>> arriving;
     for(;;){
-        for(int i=0;i<32;++i){
+        for(int i=0;i<32&&arriving.size()<512;++i){
             int ws=server.accept();if(ws<0)break;
+            arriving.push_back({ws,Clock::now()});
+        }
+        // A socket can be picked up just before its request is readable, and a joiner just before its host.
+        std::erase_if(arriving,[&](auto& a){
+            auto [ws,since]=a;
             char buf[128]={};
             bool ok=rtcGetWebSocketPath(ws,buf,sizeof buf)>0;
             std::string s=buf;
-            if(ok && s.size()==49 && (s.starts_with("/host/")||s.starts_with("/join/"))){
+            bool host=s.starts_with("/host/"),known=ok&&s.size()==49&&(host||s.starts_with("/join/"));
+            if(known){
                 auto id=s.substr(6);
-                if(s.starts_with("/host/") && !rooms.contains(id) && rooms.size()<512){
-                    rooms[id].host=ws;continue;
-                }
                 auto r=rooms.find(id);
-                if(s.starts_with("/join/") && r!=rooms.end() && r->second.guest<0){
-                    r->second.guest=ws;r->second.joined=Clock::now();continue;
-                }
+                if(host&&r==rooms.end()&&rooms.size()<512){rooms[id].host=ws;return true;}
+                if(!host&&r!=rooms.end()&&r->second.guest<0){r->second.guest=ws;r->second.joined=Clock::now();return true;}
             }
-            rtcDeleteWebSocket(ws);
-        }
+            bool hopeless=ok&&(!known||host);
+            if(!hopeless&&!rtcIsClosed(ws)&&Clock::now()-since<1s)return false;
+            rtcDeleteWebSocket(ws);return true;
+        });
         for(auto it=rooms.begin();it!=rooms.end();){
             bool alive=false;
             try{alive=it->second.poll();}catch(const std::exception&){}

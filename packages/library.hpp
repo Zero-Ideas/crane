@@ -47,7 +47,8 @@ Review reviewRelease(tuf::Repository& repo, const tuf::Session& session, release
 // Resolves, verifies, stages and installs one release into a slot named after its branch.
 Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader,
                           release::TargetSource& source, const std::string& package, const std::string& branch, const std::string& version, const fs::path& staging, bool allowDowngrade = false,
-                          const std::string& approvedReview = {});   // when given, the install proceeds only if the release still matches what was reviewed
+                          const std::string& approvedReview = {},
+                          const fs::path& folder = {});   // when given, the install proceeds only if the release still matches what was reviewed
 
 enum class Origin { Local, DeepLink, Draft };
 struct LaunchRequest { PackageId id; std::string profile; Origin origin = Origin::Local; };

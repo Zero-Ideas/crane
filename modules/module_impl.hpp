@@ -122,6 +122,7 @@ inline int attach(const CraneHost* h){
             ui::SetAllocatorFunctions(h->imguiAlloc,h->imguiFree,h->imguiAllocUser);
             ui::SetCurrentContext(static_cast<ImGuiContext*>(h->imguiContext));
             IMGUI_CHECKVERSION();
+            ImTextInitClassifiers();   // this copy never creates a context, which is what sets up its word wrapping tables
         }
         host=h;featureHome=u8(h->featureHome);engineHome=u8(h->engineHome);
         feature=makeFeature();

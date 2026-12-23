@@ -21,6 +21,8 @@ class Store:
         self.boxes = {}
         self.rooms = {}
         self.changed = threading.Condition()
+        self.answer_delay = 0       # seconds before an answer is stored, to let a local reply win
+        self.lose_responses = 0     # answers to store and then report as failed
 
     def live(self, room):
         now = time.monotonic()
@@ -90,6 +92,8 @@ def make_handler(store):
             if length <= 0 or length > MAX_BYTES:
                 return self.reply(413, b"Message too large or empty")
             body = self.rfile.read(length)
+            if r[1] == "answer":
+                time.sleep(store.answer_delay)
             with store.changed:
                 box = store.boxes.setdefault(r[0], {})
                 if box.get("closed"):
@@ -98,6 +102,11 @@ def make_handler(store):
                     return self.reply(409, b"Already written")
                 box[r[1]] = body
                 store.changed.notify_all()
+                lost = r[1] == "answer" and store.lose_responses > 0
+                store.lose_responses -= lost
+            if lost:
+                time.sleep(0.5)
+                return self.reply(503, b"Lost")
             self.reply(201)
 
         def do_GET(self):
@@ -143,7 +152,9 @@ def make_handler(store):
 
 def start():
     """Starts the server on a free local port. Returns (server, base URL)."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Store()))
+    store = Store()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+    server.store = store
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"

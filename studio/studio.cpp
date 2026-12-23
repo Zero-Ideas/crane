@@ -108,6 +108,8 @@ std::string buildRelease(const std::string& text, const fs::path& dist, size_t c
     }
     json lock = {{"schema", 1}, {"package", {{"id", pkg.id}, {"version", pkg.version}, {"publisher", pkg.publisher}}}, {"branch", pkg.branch},
                  {"install", {{"kind", pkg.kind}, {"entry", pkg.entry}, {"preserve", pkg.preserve}, {"shortcuts", pkg.shortcuts}}}, {"artifacts", artifacts}};
+    if (!pkg.folder.empty()) lock["install"]["folder"] = pkg.folder;
+    lock["about"] = {{"license", doc.get("package")->get("license")->s}, {"notes", doc.get("release")->get("notes")->s}};
     json launch = json::object();
     if (pkg.launchable) {
         json profiles = json::array();
@@ -177,7 +179,7 @@ TestReport testRelease(const std::string& lockText, const fs::path& dist, const 
         store.verify(id); r.steps.push_back("verified against the receipt");
         auto receipt = store.receipt(id);
         if (!receipt->files.empty()) {                                                                // damage something and repair it
-            auto victim = store.versionDir(id, pkg.version) / fs::path(receipt->files.begin()->first);
+            auto victim = store.versionDir(id, pkg.version) / fs::u8path(receipt->files.begin()->first);
             { std::ofstream(victim, std::ios::binary | std::ios::trunc) << "damaged"; }
             store.repair(id, pkg, payload); store.verify(id); r.steps.push_back("repaired a damaged file");
         }
@@ -207,6 +209,8 @@ PublishResult point(release::Author& a, const std::string& package, const std::s
     return {rev + 1, digest};
 }
 }
+
+int64_t branchRevision(release::Author& author, const std::string& package, const std::string& branch) { return revisionOf(author, branchPath(package, branch)); }
 
 PublishResult publish(release::Author& author, const std::string& lockText, const fs::path& dist, int64_t expected) {
     auto lock = json::parse(lockText, nullptr, false);

@@ -7,6 +7,8 @@
 //   <root>/<publisher>/<package>/<slot>/receipt.json          the active receipt. Replaced atomically
 //   <root>/<publisher>/<package>/<slot>/pending.json         a verified update waiting for the app to exit
 //   <root>/<publisher>/<package>/<slot>/data/                 user data. Outside every version folder
+//   <root>/<publisher>/<package>/<slot>/location.json      only when the person installing chose a folder. Then the version
+//                                                          folders are in <folder>/versions, beside a .crane-app.json marker
 //   <root>/leases/<publisher>~<package>~<slot>/               one file per running process
 #include "archive.hpp"
 #include "manifest.hpp"
@@ -81,6 +83,10 @@ class PackageStore {
     fs::path root_;
     fs::path slotDir(const PackageId&) const;
     fs::path leaseDir(const PackageId&) const;
+    fs::path versionsDir(const PackageId&) const;
+    bool ownsFolder(const PackageId&, const fs::path& folder) const;
+    void claimFolder(const PackageId&, const fs::path& folder);
+    void releaseFolder(const PackageId&);
     void writeAtomic(const fs::path& file, const std::string& bytes);
     Receipt build(const PackageId&, const Package&, const std::string& version, const std::string& digest, const fs::path& dir) const;
     Activation publish(const PackageId&, const Receipt&, const std::function<void()>& authorize);
@@ -100,13 +106,16 @@ public:
     // Installs or updates one slot from a verified payload. The version folder is built beside the running one, so an
     // update never touches files a running process may be using. Throws tuf::Error with Malformed for unsafe or
     // undeclared contents, Budget when the volume lacks space, Storage on I/O failure.
-    Activation install(const PackageId& id, const Package& pkg, const Payload& payload, const std::function<void()>& authorize = {});
+    // `folder` puts a new install in a folder the person chose. It must be new, empty, or left by this same install.
+    // An update stays where the application is. Only <folder>/versions is ever written or deleted.
+    Activation install(const PackageId& id, const Package& pkg, const Payload& payload, const std::function<void()>& authorize = {}, const fs::path& folder = {});
     // Applies a waiting update once nothing is running. Returns Deferred while a live process still holds a lease.
     Activation activatePending(const PackageId& id);
 
     std::optional<Receipt> receipt(const PackageId& id) const;
     std::optional<Receipt> pending(const PackageId& id) const;
     fs::path versionDir(const PackageId& id, const std::string& version) const;
+    std::optional<fs::path> location(const PackageId& id) const;   // the chosen install folder, if there is one
     fs::path dataDir(const PackageId& id) const { return slotDir(id) / "data"; }
     fs::path slotPath(const PackageId& id) const { return slotDir(id); }
     fs::path entryPath(const PackageId& id) const;           // the active version's entry file, after verifying it

@@ -147,7 +147,7 @@ int main(int argc,char** argv)try{
         return gui(c,false,{false,customProfile,why});   // Crane could not start: show the screen with the reason
     }
     if(args.empty())return gui(c,false,{false,customProfile,{}});
-    if(args[0]=="uninstall"){   // uninstall [--data] [--received] [--keep-program] [--log FILE] --confirm
+    if(args[0]=="uninstall"&&(args.size()==1||args[1].starts_with("--"))){   // "uninstall ROOT PUBLISHER ..." removes a package instead. uninstall [--data] [--received] [--keep-program] [--log FILE] --confirm
         Removal r;bool confirmed=false;fs::path log;
         for(size_t i=1;i<args.size();++i){
             if(args[i]=="--data")r.data=true;

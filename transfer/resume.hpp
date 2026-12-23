@@ -62,8 +62,24 @@ struct ResumeStore {
 };
 
 // The on-disk tree is the checkpoint. Never trust a saved byte counter after a crash.
+// Small files are written several at once, so a crash can leave later ones without an earlier one. Those are sent again.
+void trimSaved(const fs::path& stage,const Job& j){
+    size_t i=0;
+    for(;i<j.files.size();++i){
+        auto p=stage/path(j.files[i].rel);
+        if(!fs::exists(p))break;
+        if(!j.files[i].folder&&(!ordinary(p)||fs::file_size(p)!=j.files[i].bytes)){++i;break;}
+    }
+    for(size_t k=j.files.size();k-->i;){
+        auto p=stage/path(j.files[k].rel);
+        if(!fs::exists(p))continue;
+        require(ordinary(p)&&fs::is_directory(p)==j.files[k].folder&&(j.files[k].folder||fs::hard_link_count(p)==1),"Partial delivery changed");
+        fs::remove(p);   // a folder is empty by now, or this fails
+    }
+}
 uint64_t savedBytes(const fs::path& stage,const Job& j){
     checkTree(stage);
+    trimSaved(stage,j);
     size_t count=0;
     for(auto& entry:fs::recursive_directory_iterator(stage)){
         require(ordinary(entry.path())&&++count<=j.files.size(),"Unexpected item in partial delivery");

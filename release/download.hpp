@@ -2,6 +2,7 @@
 // Stages one authorized target. Only authenticated bytes ever reach the staging folder, a retry fetches only
 // the ranges that are not already verified, and the whole file is checked again before it is handed over.
 #include "updater.hpp"
+#include <functional>
 
 namespace crane::release {
 using tuf::Descriptor;
@@ -14,6 +15,14 @@ public:
     virtual void commitCheck() const {}
     // Returns up to `length` bytes starting at `offset`. Throws tuf::Error(Transport) when the source cannot answer.
     virtual std::string readRange(const std::string& logicalPath, uint64_t offset, uint64_t length) = 0;
+    struct Range { uint64_t offset = 0, length = 0; };
+    // Hands every range to `got`, in any order, in pieces of `piece` bytes counted from the range's start (the last may be
+    // shorter). `got` runs on the calling thread and may throw to stop. A source that can fetch several at once overrides this.
+    virtual void readRanges(const std::string& logicalPath, const std::vector<Range>& ranges, uint64_t piece,
+                            const std::function<void(uint64_t offset, std::string bytes)>& got) {
+        for (auto& r : ranges)
+            for (uint64_t at = 0; at < r.length; at += piece) got(r.offset + at, readRange(logicalPath, r.offset + at, std::min(piece, r.length - at)));
+    }
 };
 
 struct ChunkMap {
