@@ -71,7 +71,7 @@ class Store:
     def __init__(self):
         self.boxes = {}
         self.rooms = {}
-        self.doors = {}             # door -> the handler waiting there
+        self.doors = {}             # door -> the handlers waiting there
         self.knocks = {}            # id -> answer
         self.hubs = {}
 
@@ -94,8 +94,10 @@ def make_handler(store):
         def log_message(self, *args):
             pass
 
-        def reply(self, status, body=b"", kind="text/plain"):
+        def reply(self, status, body=b"", kind="text/plain", door=None):
             self.send_response(status)
+            if door is not None:
+                self.send_header("x-crane-door", door)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -132,6 +134,10 @@ def make_handler(store):
             key = self.headers.get("Sec-WebSocket-Key")
             if not key:
                 return self.reply(405, b"Method not allowed")
+            me = self.query("me", "")
+            self.me = me if re.fullmatch(r"[0-9a-f]{16}", me) else ""
+            self.at = int(self.query("at", "0")) if self.me else 1 << 53
+            self.since = time.monotonic()
             self.send_response(101)
             for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", ws_accept(key))):
                 self.send_header(k, v)
@@ -139,7 +145,7 @@ def make_handler(store):
             self.wfile.flush()
             self.close_connection = True
             with store.changed:
-                store.doors[door] = self
+                store.doors[door] = [h for h in store.doors.get(door, []) if h.me != self.me] + [self]
             try:
                 while True:
                     kind, data = ws_read(self.rfile)
@@ -147,15 +153,20 @@ def make_handler(store):
                         break
                     if kind == 9:
                         ws_send(self.wfile, data, 10)
+                    if kind == 2 and self.me and re.fullmatch(rb"at:[0-9]{1,13}", data):
+                        self.at = int(data[3:])
                     if kind == 2 and len(data) > 16:
                         with store.changed:
-                            store.knocks[data[:16]] = data[16:]
+                            store.knocks.setdefault(data[:16], (data[16:], self.me))
                             store.changed.notify_all()
             except OSError:
                 pass
             with store.changed:
-                if store.doors.get(door) is self:
-                    del store.doors[door]
+                left = [h for h in store.doors.get(door, []) if h is not self]
+                if left:
+                    store.doors[door] = left
+                else:
+                    store.doors.pop(door, None)
 
         def hub(self):
             m = re.fullmatch(r"/v1/(?:hub/([0-9a-f]{64})(/board)?|inbox/([0-9a-f]{64}))", urlparse(self.path).path)
@@ -243,15 +254,22 @@ def make_handler(store):
                 return self.reply(413, b"Message too large or empty")
             body, knock = self.rfile.read(length), os.urandom(8).hex().encode()
             with store.changed:
-                host = store.doors.get(door)
-                if not host:
+                skip = self.query("not", "").split(",")
+                hosts = [h for h in store.doors.get(door, []) if not h.me or h.me not in skip]
+                if not hosts:
                     return self.reply(404, b"Nobody is there")
-                ws_send(host.wfile, knock + body)
-                store.changed.wait_for(lambda: knock in store.knocks, timeout=20)
+                hosts.sort(key=lambda h: (-h.at, os.urandom(4) if h.at and h.me else b"", -h.since))
+                hosts, end = hosts[:4], time.monotonic() + 20
+                while hosts and knock not in store.knocks:
+                    try:
+                        ws_send(hosts.pop(0).wfile, knock + body)
+                    except OSError:
+                        continue
+                    store.changed.wait_for(lambda: knock in store.knocks, timeout=5 if hosts else end - time.monotonic())
                 answer = store.knocks.pop(knock, None)
             if answer is None:
                 return self.reply(504, b"No answer")
-            self.reply(200, answer, "application/octet-stream")
+            self.reply(200, answer[0], "application/octet-stream", answer[1])
 
         def do_PUT(self):
             if h := self.hub():

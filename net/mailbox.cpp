@@ -18,11 +18,15 @@ namespace {
 #ifndef CRANE_RENDEZVOUS_DEFAULT
 #define CRANE_RENDEZVOUS_DEFAULT ""
 #endif
-struct Reply { long status=0; std::string body; std::string error; int64_t version=0; };
+struct Reply { long status=0; std::string body; std::string error; int64_t version=0; std::string door; };
 size_t headers(char* p,size_t s,size_t n,void* out){
     std::string line(p,s*n);
     for(auto& c:line)c=(char)tolower((unsigned char)c);
     if(line.starts_with("x-version:"))static_cast<Reply*>(out)->version=std::atoll(line.c_str()+10);
+    if(line.starts_with("x-crane-door:")){
+        std::string who;for(char c:line.substr(13))if(isxdigit((unsigned char)c))who+=c;
+        static_cast<Reply*>(out)->door=who.size()==16?who:"";
+    }
     return s*n;
 }
 size_t collect(char* p,size_t s,size_t n,void* out){
@@ -170,9 +174,13 @@ WebReply web(const std::string& method,const std::string& url,const std::string*
     auto r=request(method,url,body,timeout,cancel);
     return {r.status,std::move(r.body),r.version};
 }
-std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message,std::atomic<bool>* cancel){
+std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message,std::atomic<bool>* cancel,
+                                  const std::vector<std::string>& except,std::string* who){
     std::atomic<bool> never{false};
-    auto r=request("POST",base+"/v1/door/"+door,&message,35,cancel?*cancel:never);
+    auto url=base+"/v1/door/"+door;
+    for(size_t i=0;i<except.size();++i)url+=(i?",":"?not=")+except[i];
+    auto r=request("POST",url,&message,35,cancel?*cancel:never);
+    if(who)*who=r.door;
     return {r.status,std::move(r.body)};
 }
 

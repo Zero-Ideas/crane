@@ -25,11 +25,15 @@
 // Doors let somebody with a package code reach the Crane that shares it, without that Crane asking all day whether
 // anyone is there. It keeps one idle WebSocket open, which sleeps here and uses no time until somebody knocks.
 //
-//   GET    /v1/door/<door>   (WebSocket)  wait at the door. A newer visitor replaces an older one
-//   POST   /v1/door/<door>                knock with a sealed message of at most 4 KiB and wait up to 20 seconds for the
-//                                         sealed answer; 404 when nobody waits there, 504 when no answer came
+//   GET    /v1/door/<door>?me=ID&at=N   (WebSocket)  wait at the door. Several can: ID (16 hex characters) tells them
+//                                         apart, and one with the same ID, or without any, replaces the older one. N is
+//                                         how new their copy is: the highest is asked first, equals share the work
+//   POST   /v1/door/<door>?not=ID,ID      knock with a sealed message of at most 4 KiB and wait up to 20 seconds for the
+//                                         sealed answer, from anyone but those. The header x-crane-door says whose it is.
+//                                         404 when nobody (else) waits there, 504 when no answer came
 //
-// Over the WebSocket each message is 16 hex characters naming the knock, then the sealed bytes, in both directions.
+// Over the WebSocket each message is 16 hex characters naming the knock, then the sealed bytes, in both directions. A
+// message "at:N" from whoever waits there says how new their copy is by now.
 //
 // Hubs push what happens as it happens. A network has one (its name is a hash only members can work out), and every
 // person has an inbox, named by their public key, that anyone can write to and only the holder of that key can read.
@@ -54,6 +58,9 @@ const ROOM_TTL_MAX_S = 24 * 60 * 60;
 const KNOCK_BYTES = 4 * 1024;
 const KNOCK_WAIT_MS = 20 * 1000;
 const KNOCKS_AT_ONCE = 32;
+const NEXT_HOST_MS = 5 * 1000; // then the next one at the door is asked too, and the first answer counts
+const HOSTS_ASKED = 4;
+const DOOR_SOCKETS = 64;
 const HUB_BYTES = 16 * 1024;
 const HUB_ENTRIES = 500;
 const HUB_SOCKETS = 300;
@@ -215,37 +222,74 @@ export class Door {
 
   async fetch(request) {
     if (request.method === "GET") {
+      const params = new URL(request.url).searchParams;
+      const me = /^[0-9a-f]{16}$/.test(params.get("me") || "") ? params.get("me") : "";
+      const at = me ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(Number(params.get("at"))) || 0)) : Number.MAX_SAFE_INTEGER;
+      const others = [];
+      for (const old of this.open()) {
+        if (old.me === me) close(old.socket, 4000, "Replaced");
+        else others.push(old);
+      }
+      if (others.length >= DOOR_SOCKETS) {
+        const last = others.reduce((a, b) => (b.at < a.at ? b : a));
+        if (last.at >= at) return text(503, "Enough people wait here");
+        close(last.socket, 4001, "Somebody has a newer copy");
+      }
       const [theirs, ours] = Object.values(new WebSocketPair());
-      for (const old of this.state.getWebSockets()) close(old, 4000, "Replaced");
       this.state.acceptWebSocket(ours); // hibernates: an idle door costs nothing
+      ours.serializeAttachment({ me, at, since: Date.now() });
       return new Response(null, { status: 101, webSocket: theirs });
     }
     const length = Number(request.headers.get("content-length") || "0");
     if (length > KNOCK_BYTES) return text(413, "Message too large");
     const body = new Uint8Array(await request.arrayBuffer());
     if (body.length === 0 || body.length > KNOCK_BYTES) return text(413, "Message too large or empty");
-    const host = this.state.getWebSockets().find((s) => s.readyState === WebSocket.OPEN);
-    if (!host) return text(404, "Nobody is there");
+    const not = new Set((new URL(request.url).searchParams.get("not") || "").split(","));
+    const hosts = this.open().filter((h) => !h.me || !not.has(h.me));
+    if (hosts.length === 0) return text(404, "Nobody is there");
+    // Newest copy first. Equals in any order, except those that don't say: there the latest arrival is the live one.
+    for (const h of hosts) h.turn = h.at > 0 && h.me ? Math.random() : -h.since;
+    hosts.sort((a, b) => b.at - a.at || a.turn - b.turn);
+    hosts.length = Math.min(hosts.length, HOSTS_ASKED);
     if (this.knocks.size >= KNOCKS_AT_ONCE) return text(503, "Busy");
     const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
     const message = new Uint8Array(16 + body.length);
     message.set(new TextEncoder().encode(id));
     message.set(body, 16);
     const answer = await new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), KNOCK_WAIT_MS);
-      this.knocks.set(id, (bytes) => { clearTimeout(timer); resolve(bytes); });
-      try { host.send(message); } catch { clearTimeout(timer); resolve(null); }
+      const end = Date.now() + KNOCK_WAIT_MS;
+      let timer = null;
+      this.knocks.set(id, (bytes, me) => { clearTimeout(timer); resolve({ bytes, me }); });
+      const ask = () => {
+        while (hosts.length > 0) {
+          try { hosts.shift().socket.send(message); } catch { continue; }
+          timer = setTimeout(ask, hosts.length > 0 ? NEXT_HOST_MS : Math.max(0, end - Date.now()));
+          return;
+        }
+        resolve(null);
+      };
+      ask();
     });
     this.knocks.delete(id);
     if (!answer) return text(504, "No answer");
-    return new Response(answer, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
+    return new Response(answer.bytes, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store", "x-crane-door": answer.me } });
+  }
+
+  open() {
+    return this.state.getWebSockets().filter((s) => s.readyState === WebSocket.OPEN)
+      .map((socket) => ({ me: "", at: Number.MAX_SAFE_INTEGER, since: 0, ...socket.deserializeAttachment(), socket }));
   }
 
   webSocketMessage(socket, message) {
-    if (typeof message === "string" || message.byteLength <= 16 || message.byteLength > 16 + KNOCK_BYTES) return;
+    if (typeof message === "string" || message.byteLength > 16 + KNOCK_BYTES) return;
     const bytes = new Uint8Array(message);
+    if (bytes.length <= 16) {
+      const at = /^at:([0-9]{1,13})$/.exec(new TextDecoder().decode(bytes)), was = socket.deserializeAttachment();
+      if (at && was && was.me) socket.serializeAttachment({ ...was, at: Number(at[1]) });
+      return;
+    }
     const answer = this.knocks.get(new TextDecoder().decode(bytes.subarray(0, 16)));
-    if (answer) answer(bytes.slice(16));
+    if (answer) answer(bytes.slice(16), (socket.deserializeAttachment() || {}).me || "");
   }
 
   webSocketClose(socket, code) {

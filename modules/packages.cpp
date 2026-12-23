@@ -8,6 +8,8 @@
 #include "shared.hpp"
 #include "library.hpp"
 #include "studio.hpp"
+#include "project.hpp"
+#include "archive.hpp"
 #include "share.hpp"
 #include <atomic>
 #include <ctime>
@@ -95,6 +97,89 @@ static std::unique_ptr<release::Remote> openShared(const std::string& code){
     return std::make_unique<SharedRepository>(code);
 }
 
+// Something only the computer at the other end can be blamed for: another one that shares the package may do better.
+struct Suspect:std::runtime_error{using runtime_error::runtime_error;};
+static void trust(bool ok,const char* why){if(!ok)throw Suspect(why);}
+
+// A copy of one installed release that can be handed on: the publisher's signed listings, the release's own small files
+// and the download, laid out as the publisher's repository is. Making one is done by being a newcomer who trusts nothing
+// but the publisher's root, and writing down every file that newcomer reads. Opened without a source, the newcomer reads
+// what was kept, which proves that a stranger can install from it and that nothing in it differs from what was signed.
+struct Kept {
+    struct Files final:release::Remote {
+        fs::path dir,cache;release::DirSource listings;release::DirTargets blobs;tuf::Source* metadata=nullptr;release::TargetSource* targets=nullptr;
+        explicit Files(const fs::path& d):dir(d),listings(d/"metadata"),blobs(d/"targets"){}
+        static void write(const fs::path& p,const std::string& bytes){
+            fs::create_directories(p.parent_path());
+            std::ofstream out(p,std::ios::binary|std::ios::trunc);out.write(bytes.data(),std::streamsize(bytes.size()));out.flush();
+            check(bool(out),"Cannot keep a copy to share. Is the disk full?");
+        }
+        // The listings this computer just checked are still in its trust store. Only the older roots have to be fetched.
+        std::string known(const std::string& name) const {
+            auto dot=name.find('.');
+            auto file=name=="timestamp.json"?name:name.ends_with(".json")&&dot+1<name.size()-4?name.substr(dot+1):std::string();
+            if(file.empty()||file=="root.json"||cache.empty())return {};
+            try{
+                auto bytes=read(cache/file,64u<<20);
+                if(file==name||std::to_string(json::parse(bytes).at("signed").at("version").get<int64_t>())==name.substr(0,dot))return bytes;
+            }catch(const std::exception&){}
+            return {};
+        }
+        tuf::Fetch fetch(const std::string& name,size_t limit)override{
+            if(!metadata)return listings.fetch(name,limit);
+            tuf::Fetch f{tuf::Fetch::Ok,known(name)};
+            if(f.bytes.empty())f=metadata->fetch(name,limit);
+            if(f.status==tuf::Fetch::Ok&&f.bytes.size()<=limit&&name.find_first_of("/\\:")==name.npos)write(dir/"metadata"/fs::u8path(name),f.bytes);
+            return f;
+        }
+        std::string readRange(const std::string& path,uint64_t at,uint64_t length)override{
+            if(!targets)return blobs.readRange(path,at,length);
+            auto bytes=targets->readRange(path,at,length);
+            check(at==0&&tuf::validLogicalPath(path),"Unexpected read");write(dir/"targets"/fs::u8path(path),bytes);
+            return bytes;
+        }
+    } files;
+    struct Trust{fs::path dir;~Trust(){std::error_code e;fs::remove_all(dir,e);}} trust;   // after the repository that uses it
+    std::unique_ptr<tuf::Repository> repo;
+    packages::BranchPointer pointer;
+    release::Resolved found;
+    static constexpr const char* Newcomer="check";
+    Kept(const fs::path& dir,const std::string& root,const std::string& package,const std::string& branch,Opened* from=nullptr,const fs::path& cache={})
+        :files(dir),trust{dir/Newcomer}{
+        std::error_code e;fs::remove_all(trust.dir,e);
+        if(from){files.metadata=&from->metadata;files.targets=&from->targets;files.cache=cache;Files::write(dir/"metadata"/"1.root.json",root);}
+        repo=release::openRepository({release::Domain::Test,trust.dir,{root},{}},files);
+        auto session=repo->refresh();
+        release::ReleaseReader reader(*repo,files,release::detectHost());
+        pointer=packages::readPointer(*repo,session,files,package,branch);
+        check(token(pointer.version),"The publisher has withdrawn this version");
+        packages::reviewRelease(*repo,session,reader,files,package,pointer.version);
+        found=reader.resolve(session,studio::releasePath(package,pointer.version,"manifest.json"));
+        check(tuf::validLogicalPath(found.build.path),"Unsafe file name");
+    }
+    fs::path archive() const {return files.dir/"targets"/fs::u8path(found.build.path);}
+    bool complete() const {
+        std::error_code e;
+        if(!fs::is_regular_file(archive(),e))return false;
+        try{repo->verify(found.build,archive());return true;}catch(const tuf::Error&){return false;}
+    }
+    // Packing the installed files again gives the very same download when Crane packed it in the first place.
+    bool rebuild(const packages::PackageStore& apps,const packages::PackageId& k){
+        auto r=apps.receipt(k);
+        if(!r||r->version!=pointer.version)return false;
+        std::error_code e;
+        try{
+            fs::create_directories(archive().parent_path());
+            auto folder=apps.versionDir(k,r->version);
+            if(packages::formatOf(found.artifact.file)!=packages::Format::Single)studio::packZip(folder,archive());
+            else if(r->files.size()==1)fs::copy_file(folder/fs::u8path(r->files.begin()->first),archive(),fs::copy_options::overwrite_existing);
+            if(complete())return true;
+        }catch(const std::exception&){}
+        fs::remove(archive(),e);
+        return false;
+    }
+};
+
 struct Packages final:module::Feature {
     struct Cleanup{~Cleanup(){arrived.reset();crane::shareCleanup();}} cleanup;   // first in, last out: after every thread below
     fs::path home=module::featureHome;
@@ -105,16 +190,123 @@ struct Packages final:module::Feature {
         try{auto j=json::parse(read(sharesFile(),1<<20));if(j.is_object())return j;}catch(const std::exception&){}
         return json::object();
     }
-    // Only this package's files and the signed listings can be read, whatever is asked for.
+    // ---- installed packages that are shared on under the code they came with. Each has a folder in <home>/reshare, and
+    // index.json there says {"<key>": {code, package, branch, revision, folder, archive, on}} ----
+    // The small signed files are kept for everything installed with a code, so sharing can start even when nobody else is
+    // there any more. The download itself, which takes the space, is kept only while it is shared.
+    fs::path reshareHome() const {return home/"reshare";}
+    static std::string reshareKey(const std::string& root,const packages::PackageId& k){
+        return tuf::sha256Hex(json::array({root,k.publisher,k.package,k.slot}).dump()).substr(0,24);
+    }
+    json reshares() const {
+        try{auto j=json::parse(read(reshareHome()/"index.json",4u<<20));if(j.is_object())return j;}catch(const std::exception&){}
+        return json::object();
+    }
+    void saveReshares(const json& all) const {
+        save(reshareHome()/"index.json",all);
+        std::set<std::string> used;for(auto& e:all)used.insert(e.value("folder",""));
+        std::error_code e;
+        for(auto& d:fs::directory_iterator(reshareHome(),e))                  // copies that were replaced or are no longer wanted
+            if(!d.is_symlink()&&d.is_directory()&&!used.contains(d.path().filename().string())){std::error_code busy;fs::remove_all(d.path(),busy);}
+    }
+    fs::path newReshareFolder(const std::string& key) const {
+        unsigned char r[4];randombytes_buf(r,sizeof r);return reshareHome()/(key.substr(0,12)+"-"+tuf::toHex(r,sizeof r));
+    }
+    static json reshareEntry(const std::string& code,const packages::PackageId& k,const Kept& kept,bool on){
+        return {{"code",code},{"package",k.package},{"branch",k.slot},{"revision",kept.pointer.revision},{"folder",kept.files.dir.filename().string()},
+                {"archive",kept.found.build.path},{"on",on}};
+    }
+    fs::path trustFor(const std::string& where) const {   // what one package's sharers have doesn't say how new another's must be
+        return isCode(where)?home/"trust"/("code-"+tuf::sha256Hex(where).substr(0,16)):home/"trust";
+    }
+    static fs::path trustStore(const fs::path& trust,const std::string& root){return trust/"test"/root.substr(0,16);}
+    // After an installation: keeps what sharing needs, and carries on sharing with the new version.
+    void keepCopy(Opened& src,const packages::PackageStore& apps,const packages::PackageId& k,const fs::path& dir,bool on){
+        std::optional<Kept> kept;
+        kept.emplace(dir,src.anchor.rootBytes,k.package,k.slot,&src,trustStore(trustFor(src.location),src.root));
+        if(on)check(kept->complete()||kept->rebuild(apps,k),"The download could not be kept");
+        auto entry=reshareEntry(src.location.substr(6),k,*kept,on);kept.reset();
+        auto all=reshares();all[reshareKey(src.root,k)]=entry;saveReshares(all);
+    }
+    // Starts sharing something installed earlier: from what was kept and the installed files when they still are what was
+    // signed, else with the help of whoever shares it now.
+    json reshare(const packages::PackageStore& apps,const std::string& root,const packages::PackageId& k){
+        auto source=json::parse(read(apps.slotPath(k)/"source.json",1<<20));
+        auto where=source.at("location").get<std::string>(),rootText=std::string();
+        check(isCode(where),"Only packages installed with a package code can be shared on. For this one, share where you got it");
+        auto code=where.substr(6),key=reshareKey(root,k);
+        auto all=reshares();
+        auto folder=all.contains(key)?all[key].value("folder",std::string()):std::string();
+        std::string problem;
+        if(token(folder))try{
+            auto dir=reshareHome()/folder;
+            rootText=read(dir/"metadata"/"1.root.json",512000);
+            check(tuf::identityOf({rootText})==root,"Unexpected publisher");
+            std::optional<Kept> kept;kept.emplace(dir,rootText,k.package,k.slot);
+            if(kept->complete()||kept->rebuild(apps,k)){
+                auto entry=reshareEntry(code,k,*kept,true);kept.reset();
+                all[key]=entry;saveReshares(all);
+                return {{"shared",k.package},{"code",code}};
+            }
+        }catch(const std::exception&){}
+        auto anchor=source.at("root").dump();
+        check(tuf::identityOf({anchor})==root,"Unexpected publisher");
+        Opened src(where,tuf::Anchor{anchor},trustFor(where));
+        auto dir=newReshareFolder(key);
+        struct Undo{fs::path dir;bool done=false;~Undo(){std::error_code e;if(!done)fs::remove_all(dir,e);}} undo{dir};
+        std::optional<Kept> kept;
+        kept.emplace(dir,anchor,k.package,k.slot,&src,trustStore(trustFor(where),root));
+        if(!kept->rebuild(apps,k)){
+            release::reportTotal(uint64_t(kept->found.build.length));
+            release::reportLog("Downloading a copy of "+k.package+" to share");
+            release::Stager stager(*kept->repo,src.targets,home/"staging"/root);
+            auto staged=stager.stage(kept->found.build);
+            fs::create_directories(kept->archive().parent_path());
+            fs::rename(staged.file,kept->archive());
+            stager.discard(kept->found.build);
+            trust(kept->complete(),"The download differs from what the publisher signed");
+        }
+        auto entry=reshareEntry(code,k,*kept,true);kept.reset();undo.done=true;
+        all[key]=entry;saveReshares(all);
+        return {{"shared",k.package},{"code",code}};
+    }
+    void dropReshare(const std::string& root,const packages::PackageId& k,bool forget){
+        auto all=reshares();auto key=reshareKey(root,k);
+        if(!all.contains(key))return;
+        auto e=all[key];
+        if(forget)all.erase(key);else all[key]["on"]=false;
+        saveReshares(all);
+        auto folder=e.value("folder",std::string()),archive=e.value("archive",std::string());
+        std::error_code gone;
+        if(!forget&&token(folder)&&tuf::validLogicalPath(archive))fs::remove(reshareHome()/folder/"targets"/fs::u8path(archive),gone);
+    }
+
+    // Everything this computer shares: what it published, then what it passes on.
     std::vector<crane::ShareHost::Item> shareItems() const {
         std::vector<crane::ShareHost::Item> out;
+        std::set<std::string> mine;
         auto all=shares();
         for(auto& [key,code]:all.items()){
             auto cut=key.rfind('/');
-            if(cut==key.npos||!code.is_string()||crane::cleanPackageCode(code)!=code.get<std::string>())continue;
+            if(cut==key.npos||!code.is_string())continue;
             auto package=key.substr(0,cut),branch=key.substr(cut+1);
             if(!token(package)||!token(branch))continue;
-            out.push_back({code,{{"package",package},{"branch",branch}},[repo=repository(),package](const std::string& path,uint64_t at,uint64_t n)->std::optional<std::string>{
+            uint64_t revision=1;
+            try{revision=json::parse(read(repository()/"targets"/package/"branches"/(branch+".json"),1<<20)).at("revision").get<uint64_t>();}catch(const std::exception&){}
+            mine.insert(code.get<std::string>());
+            shareItem(out,code,package,branch,revision,repository());
+        }
+        for(auto& e:reshares())try{
+            auto code=e.at("code").get<std::string>(),package=e.at("package").get<std::string>(),branch=e.at("branch").get<std::string>(),folder=e.at("folder").get<std::string>();
+            if(e.at("on")==true&&!mine.contains(code)&&token(package)&&token(branch)&&token(folder))
+                shareItem(out,code,package,branch,e.at("revision").get<uint64_t>(),reshareHome()/folder);
+        }catch(const std::exception&){}
+        return out;
+    }
+    // Only this package's files and the signed listings can be read, whatever is asked for.
+    static void shareItem(std::vector<crane::ShareHost::Item>& out,const std::string& code,const std::string& package,const std::string& branch,uint64_t revision,const fs::path& from){
+        if(crane::cleanPackageCode(code)!=code)return;
+        out.push_back({code,{{"package",package},{"branch",branch}},[repo=from,package](const std::string& path,uint64_t at,uint64_t n)->std::optional<std::string>{
                 fs::path file;
                 if(path.starts_with("metadata/")){
                     auto name=path.substr(9);
@@ -133,21 +325,46 @@ struct Packages final:module::Feature {
                 in.read(bytes.data(),std::streamsize(bytes.size()));
                 check(uint64_t(in.gcount())==bytes.size(),"Cannot read a shared file");
                 return bytes;
-            }});
-        }
-        return out;
+            },std::max<uint64_t>(1,revision)});
+    }
+    static std::string signature(const std::vector<crane::ShareHost::Item>& items,const json& reshared){
+        std::string s=reshared.dump();for(auto& i:items)s+="\n"+i.code+" "+std::to_string(i.revision);return s;
     }
     std::unique_ptr<crane::ShareHost> sharing;
     std::string sharedAs;
-    // Follows shares.json, which any command may have changed.
+    // Follows the two lists, which any command may have changed, and new versions of what is shared.
     void share(){
-        auto now=shares();
-        if(now.empty()&&!sharing)return;
-        if(now.dump()==sharedAs)return;
-        sharedAs=now.dump();
-        if(now.empty()){sharing.reset();return;}
+        auto items=shareItems();
+        if(items.empty()){sharing.reset();sharedAs.clear();return;}
+        auto now=signature(items,reshares());
+        if(sharing&&now==sharedAs)return;
+        sharedAs=now;
         if(!sharing)sharing=std::make_unique<crane::ShareHost>();
-        sharing->set(shareItems());
+        sharing->set(std::move(items));
+    }
+    // Runs a command, and when it reads through a package code and the computer that answered turns out to have something
+    // wrong, old or unfinished, runs it again with the next one that shares the same code.
+    json attempt(const Args& a){
+        std::string code;
+        if(a.size()>1)code=crane::cleanPackageCode(a[0]=="review-code"?a[1]:isCode(a[1])?a[1].substr(6):"");
+        if(code.empty())return execute(a);
+        crane::ShareGuest::forgive(code);
+        std::exception_ptr first;
+        auto told=[&]{
+            try{std::rethrow_exception(first?first:std::current_exception());}
+            catch(const tuf::Error& e){
+                if(e.code==tuf::Err::BadVersion&&(a[0]!="install"||first))throw std::runtime_error("The people sharing this package right now have an older copy than one you've already seen. Try again when its publisher has Crane open");
+                if(e.code==tuf::Err::Expired)throw std::runtime_error("The signatures on this package have run out. Its publisher has to publish again before anyone can install it");
+                throw;
+            }
+        };
+        for(;;)try{return execute(a);}
+        catch(const tuf::Error& e){
+            if(e.code==tuf::Err::Storage||e.code==tuf::Err::Unsupported||e.code==tuf::Err::Budget||!crane::ShareGuest::refuse(code))told();
+            if(!first)first=std::current_exception();
+        }
+        catch(const Suspect&){if(!crane::ShareGuest::refuse(code))told();if(!first)first=std::current_exception();}
+        catch(const crane::ShareGuest::NobodyElse&){told();}
     }
     // Installs and update downloads are jobs: their bytes and steps go to the window's progress (or, from the
     // command line, a local one) and to <feature home>/logs/packages.log.
@@ -159,20 +376,22 @@ struct Packages final:module::Feature {
             auto until=std::chrono::steady_clock::now()+std::chrono::seconds(std::stoi(a[1]));
             crane::ShareHost host;std::string as;
             while(std::chrono::steady_clock::now()<until){
-                if(auto now=shares().dump();now!=as){as=now;host.set(shareItems());}
+                auto items=shareItems();
+                if(auto now=signature(items,reshares());now!=as){as=now;host.set(std::move(items));}
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
             return {{"served",true}};
         }
         Lease lease(home,"packages");
-        if(cmd!="install"&&cmd!="activate"&&cmd!="updates"&&cmd!="refresh-subscriptions")return execute(a);
+        if(cmd!="install"&&cmd!="activate"&&cmd!="updates"&&cmd!="refresh-subscriptions"&&cmd!="reshare")return attempt(a);
         auto what=cmd=="install"&&a.size()>3?"Installing "+a[3]:cmd=="activate"&&a.size()>3?"Applying the update to "+a[3]:
+                  cmd=="reshare"&&a.size()>3?"Getting "+a[3]+" ready to share":
                   std::string("Checking subscriptions");
         release::Progress local;
         auto* p=release::current?release::current:&local;
         p->begin(what,home/"logs"/"packages.log");
         release::Reporting reporting(p);
-        try{auto r=execute(a);p->end("Finished");return r;}
+        try{auto r=attempt(a);p->end("Finished");return r;}
         catch(const std::exception& e){p->end(std::string("Failed: ")+e.what());throw;}
     }
     static shortcuts::Target shortcutTarget(const packages::PackageStore& apps,const packages::PackageId& k){
@@ -199,7 +418,7 @@ struct Packages final:module::Feature {
                     packages::Library library(home/"subscriptions"/(d.path().filename().string()+".json"));
                     bool automatic=false;
                     for(auto& s:library.list())automatic|=s.policy=="auto";
-                    if(automatic)for(auto& row:execute({"updates",source.at("location"),utf8(anchor)}))reports.push_back(row);
+                    if(automatic)for(auto& row:attempt({"updates",source.at("location"),utf8(anchor)}))reports.push_back(row);
                 }catch(const std::exception& e){reports.push_back({{"error",e.what()}});}
             }
             return reports;
@@ -210,7 +429,8 @@ struct Packages final:module::Feature {
             return {{"unsubscribed",p.id(3)}};
         }
         if(cmd=="list"){
-            json entries=json::array();
+            json entries=json::array(),kept=reshares();
+            std::set<std::string> mine;for(auto& c:shares())if(c.is_string())mine.insert(c.get<std::string>());
             if(fs::exists(home/"apps"))for(auto& root:fs::directory_iterator(home/"apps")){
                 if(!root.is_directory()||root.is_symlink())continue;
                 packages::PackageStore apps(root.path());
@@ -222,7 +442,13 @@ struct Packages final:module::Feature {
                     }catch(const std::exception&){} // local applications still work without the optional page
                     json source=nullptr;
                     try{source=json::parse(read(apps.slotPath(k)/"source.json",1<<20));}catch(const std::exception&){}
-                    entries.push_back({{"source",source},{"folder",utf8(apps.versionDir(k,r->version))},{"kind",r->kind},{"shortcuts",shortcuts::kept(apps.slotPath(k))},{"root",root.path().filename().string()},{"publisher",k.publisher},{"package",k.package},{"branch",k.slot},{"version",r->version},{"launch",r->launch},{"page",page},{"pending",bool(apps.pending(k))}});
+                    // Installed with somebody's code: this computer can pass it on under the same one.
+                    json reshared=nullptr;
+                    if(auto from=source.is_object()?source.value("location",std::string()):std::string();isCode(from)&&!mine.contains(from.substr(6))){
+                        auto key=reshareKey(root.path().filename().string(),k);
+                        reshared={{"code",from.substr(6)},{"on",kept.contains(key)&&kept[key].value("on",false)}};
+                    }
+                    entries.push_back({{"reshare",reshared},{"source",source},{"folder",utf8(apps.versionDir(k,r->version))},{"kind",r->kind},{"shortcuts",shortcuts::kept(apps.slotPath(k))},{"root",root.path().filename().string()},{"publisher",k.publisher},{"package",k.package},{"branch",k.slot},{"version",r->version},{"launch",r->launch},{"page",page},{"pending",bool(apps.pending(k))}});
                 }
             }
             return entries;
@@ -236,7 +462,7 @@ struct Packages final:module::Feature {
             for(auto& x:execute({"published"}))have|=x["package"]==package&&x["branch"]==branch;
             check(have,"Publish "+package+" on this computer with Studio first. Only its publisher can share it with a code");
             auto root=read(repository()/"metadata"/"1.root.json");
-            if(!all.contains(key)){all[key]=crane::newPackageCode(tuf::identityOf({root}));save(sharesFile(),all);}
+            if(!all.contains(key)){all[key]=crane::newPackageCode(tuf::identityOf({root}),key);save(sharesFile(),all);}
             return {{"code",all[key]},{"package",package},{"branch",branch},{"root",json::parse(root)}};
         }
         if(cmd=="review-code"){
@@ -245,11 +471,11 @@ struct Packages final:module::Feature {
             auto source=std::make_unique<SharedRepository>(code);
             auto about=source->guest.details();
             auto package=about.value("package",""),branch=about.value("branch","");
-            check(token(package)&&token(branch),"The other computer sent an invalid package name");
+            trust(token(package)&&token(branch),"The other computer sent an invalid package name");
             auto root=source->fetch("1.root.json",512000);
-            check(root.status==tuf::Fetch::Ok,"The other computer has no signed package behind this code");
+            trust(root.status==tuf::Fetch::Ok,"The other computer has no signed package behind this code");
             auto identity=tuf::identityOf({root.bytes});
-            check(crane::codeMatchesRoot(code,identity),"This package is not signed by the person who made the code, so it was refused");
+            trust(crane::codeMatches(code,identity,package+"/"+branch),"This package is not signed by the person who made the code, so it was refused");
             auto anchor=home/"codes"/(identity+".root.json");
             save(anchor,json::parse(root.bytes));
             arrived=std::move(source);arrivedCode=code;
@@ -270,15 +496,17 @@ struct Packages final:module::Feature {
             }catch(const std::exception&){}
             return out;
         }
-        if(cmd=="launch"||cmd=="verify"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"){
+        if(cmd=="launch"||cmd=="verify"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"||cmd=="reshare"||cmd=="unreshare"){
             packages::PackageStore apps(home/"apps"/p.id(1));
             packages::PackageId k{p.id(2),p.id(3),p.id(4)};
             if(cmd=="verify"){apps.verify(k);return {{"verified",true}};}
+            if(cmd=="reshare"){check(bool(apps.receipt(k)),"Install it first");return reshare(apps,p.id(1),k);}
+            if(cmd=="unreshare"){dropReshare(p.id(1),k,false);return {{"stopped",k.package}};}
             if(cmd=="uninstall"){
                 check(p.arg(5)=="--confirm","Confirm removal");
                 check(apps.liveLeases(k)==0,"Close the application before removing it");
                 try{shortcuts::clear(apps,k);}catch(const std::exception& e){release::reportLog(std::string("A shortcut could not be removed: ")+e.what());}
-                apps.uninstall(k);return {{"removed",k.package}};
+                apps.uninstall(k);dropReshare(p.id(1),k,true);return {{"removed",k.package}};
             }
             if(cmd=="shortcuts"){
                 check(shortcuts::supported(),"Shortcuts are not available on this system");
@@ -289,7 +517,7 @@ struct Packages final:module::Feature {
                 auto pending=json::parse(read(apps.slotPath(k)/"approved-update.json"));
                 auto anchor=apps.slotPath(k)/"pinned-root.json";
                 check(tuf::identityOf({read(anchor)})==p.id(1),"Unexpected repository identity");
-                return execute({"install",pending.at("location"),utf8(anchor),k.package,k.slot,pending.at("approval"),"",
+                return attempt({"install",pending.at("location"),utf8(anchor),k.package,k.slot,pending.at("approval"),"",
                                 pending.value("shortcuts",shortcuts::text(shortcuts::kept(apps.slotPath(k))))});
             }
             packages::Launcher start(apps);
@@ -298,7 +526,7 @@ struct Packages final:module::Feature {
             return {{"pid",proc.pid}};
         }
         check(cmd=="updates"||cmd=="review"||cmd=="subscribe"||cmd=="install","Unknown package command");
-        Opened src(p.arg(1),p.file(2),home/"trust");
+        Opened src(p.arg(1),p.file(2),trustFor(p.arg(1)));
         auto& root=src.root;
         packages::PackageStore apps(home/"apps"/root);
         packages::Library library(home/"subscriptions"/(root+".json"));
@@ -313,7 +541,7 @@ struct Packages final:module::Feature {
         }
         auto package=p.id(3),branch=p.id(4);
         auto ptr=packages::readPointer(*src.repo,src.session,src.targets,package,branch);
-        check(token(ptr.version),"Branch has no available version");
+        trust(token(ptr.version),"Branch has no available version");
         auto r=packages::reviewRelease(*src.repo,src.session,src.reader,src.targets,package,ptr.version);
         check(token(r.publisher),"Invalid publisher");
         auto path=studio::releasePath(package,ptr.version,"lock.json");
@@ -323,7 +551,7 @@ struct Packages final:module::Feature {
         tuf::Repository::verifyBytes(hit.descriptor,data);
         auto lock=json::parse(data);
         packages::PackageId target{r.publisher,package,branch};
-        check(studio::lockIsIntact(lock)&&lock.at("digest")==ptr.release,"Branch and lock disagree");
+        trust(studio::lockIsIntact(lock)&&lock.at("digest")==ptr.release,"Branch and lock disagree");
         auto digest=tuf::sha256Hex(json::array({root,package,branch,ptr.revision,r.digest}).dump());
         if(cmd=="review"){
             // The publisher only suggests a folder name. It is checked again here, and the person installing decides.
@@ -340,7 +568,7 @@ struct Packages final:module::Feature {
             {"install_folder",name.empty()||base.empty()?"":utf8(base/fs::u8path(name))},
             {"page",lock.value("page",json::object())}};
         }
-        check(p.arg(5)==digest,"Review changed. Review this branch again.");
+        trust(p.arg(5)==digest,"Review changed. Review this branch again.");
         auto origin=src.remote?src.location:utf8(src.directory);
         if(cmd=="subscribe"){
             auto policy=a.size()>6?p.id(6):"notify";
@@ -360,8 +588,11 @@ struct Packages final:module::Feature {
             auto inside=fs::weakly_canonical(chosen,e).lexically_relative(fs::weakly_canonical(home,e));
             check(inside.empty()||*inside.begin()=="..","choose a folder outside Crane's own data");
         }
+        auto key=reshareKey(root,target);
+        bool passOn=isCode(origin)&&((a.size()>8&&a[8]=="share")||reshares().value(key,json::object()).value("on",false));
+        auto copy=newReshareFolder(key);
         auto result=packages::installRelease(apps,*src.repo,src.session,src.reader,src.targets,package,branch,ptr.version,home/"staging"/root,false,r.digest,
-                                             chosen);
+                                             chosen,passOn?copy/"targets":fs::path());
         packages::PackageId installed{r.publisher,package,branch};
         auto slot=apps.slotPath(installed);
         // Where it came from, so it can be shared (a network's package list) and fetched again by others.
@@ -377,6 +608,14 @@ struct Packages final:module::Feature {
             if(a.size()>7)update["shortcuts"]=shortcuts::text(shortcuts::parse(a[7]));   // made when the update is applied
             save(slot/"approved-update.json",update);
         }
+        std::string shareProblem;
+        if(isCode(origin))try{
+            keepCopy(src,apps,installed,copy,passOn);
+            if(passOn)release::reportLog("Sharing "+package+" "+ptr.version+" with the code it came with");
+        }catch(const std::exception& e){
+            std::error_code gone;fs::remove_all(copy,gone);
+            if(passOn){shareProblem=e.what();release::reportLog("Installed, but it can't be shared on: "+shareProblem);}
+        }
         // Shortcuts are extra: a problem with one never undoes the installation.
         std::string shortcutProblem;
         if(result==packages::Activation::Active&&r.kind=="portable"&&shortcuts::supported())try{
@@ -384,13 +623,15 @@ struct Packages final:module::Feature {
             if(!want.empty()||fs::exists(slot/"shortcuts.json"))shortcuts::apply(apps,installed,shortcutTarget(apps,installed),want);
             for(auto& w:want)release::reportLog(w=="desktop"?"Added the desktop shortcut":"Added the Start menu shortcut");
         }catch(const std::exception& e){shortcutProblem=e.what();release::reportLog("Installed, but without a shortcut: "+shortcutProblem);}
-        return {{"shortcut_problem",shortcutProblem},{"status",result==packages::Activation::Active?"Installed":"Waiting for application exit"},{"version",ptr.version}};
+        return {{"shortcut_problem",shortcutProblem},{"share_problem",shareProblem},{"status",result==packages::Activation::Active?"Installed":"Waiting for application exit"},{"version",ptr.version}};
     }
 
     // The library window.
     release::Progress progress;   // declared before the runner, which may still be reporting to it as it closes
     module::Runner runner;
     Packages(){runner.progress=&progress;openCode=openShared;}
+    static constexpr const char* PassOnNote="Others with the code can then get it from here while Crane is open, even when the publisher is offline. "
+        "Every copy is checked against the publisher's signature. It uses your upload, keeps the download on your disk, and the people who get it from you can see this computer's internet address.";
     char codeText[64]{};
     std::string stopping,copied;                    // the package whose sharing is about to end; the code just copied
     json codes=json::object();                      // shares.json, reread now and then
@@ -398,6 +639,7 @@ struct Packages final:module::Feature {
     bool open=false,listed=false;
     json apps,review,published=json::array();
     char installFolder[1024]{};
+    bool passOn=false;                              // share what is about to be installed
     module::FolderPick folderPick;
     bool mineListed=false;
     uint64_t nextRefresh=0;
@@ -429,7 +671,7 @@ struct Packages final:module::Feature {
             else if(cmd=="published"){published=result;runner.status.clear();}
             else if(cmd=="share"||cmd=="unshare"){nextShare={};runner.status.clear();}
             else if(cmd=="review"||cmd=="review-code"){
-                review=result;
+                review=result;passOn=false;
                 if(cmd=="review-code"){
                     auto put=[&](char* to,size_t n,const char* k){snprintf(to,n,"%s",result.at(k).get<std::string>().c_str());};
                     put(repo,sizeof repo,"location");put(anchor,sizeof anchor,"anchor");put(pkg,sizeof pkg,"package");put(branch,sizeof branch,"branch");
@@ -437,8 +679,10 @@ struct Packages final:module::Feature {
                 snprintf(installFolder,sizeof installFolder,"%s",result.value("install_folder",std::string()).c_str());
             }
             else{
-                runner.status=cmd=="install"||cmd=="activate"?module::installedText(result):cmd=="refresh-subscriptions"?"Subscriptions checked.":"Done.";
-                if(cmd=="install"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"){listed=mineListed=false;review=nullptr;}
+                runner.status=cmd=="install"||cmd=="activate"?module::installedText(result):cmd=="refresh-subscriptions"?"Subscriptions checked.":
+                    cmd=="reshare"?"Shared. Others can now get it from this computer with the same code.":cmd=="unreshare"?"No longer shared from this computer.":"Done.";
+                if(auto why=result.is_object()?result.value("share_problem",std::string()):std::string();!why.empty())runner.status+=" It couldn't be shared on: "+why;
+                if(cmd=="install"||cmd=="uninstall"||cmd=="activate"||cmd=="shortcuts"||cmd=="reshare"||cmd=="unreshare"){listed=mineListed=false;if(cmd!="reshare"&&cmd!="unreshare")review=nullptr;}
                 if(cmd=="refresh-subscriptions")listed=false;
             }
         }
@@ -474,7 +718,7 @@ struct Packages final:module::Feature {
             ui::TableSetupColumn("Application",ImGuiTableColumnFlags_WidthStretch);
             ui::TableSetupColumn("Version",ImGuiTableColumnFlags_WidthFixed,6*em);
             ui::TableSetupColumn("Branch",ImGuiTableColumnFlags_WidthFixed,6*em);
-            ui::TableSetupColumn("Actions",ImGuiTableColumnFlags_WidthFixed,30*em);
+            ui::TableSetupColumn("Actions",ImGuiTableColumnFlags_WidthFixed,35*em);
             ui::TableHeadersRow();
             if(!apps.is_array()||apps.empty()){ui::TableNextColumn();ui::TextDisabled("%s",apps.is_array()?"No applications installed yet":"Loading...");}
             if(apps.is_array())for(auto& app:apps){
@@ -502,6 +746,26 @@ struct Packages final:module::Feature {
                         }
                         if(changed){a[0]="shortcuts";auto c=a;c.push_back(shortcuts::text(have));runner.send(c);ui::CloseCurrentPopup();}
                         ui::EndPopup();
+                    }
+                }
+                if(app["reshare"].is_object()){
+                    bool on=app["reshare"]["on"];auto code=app["reshare"]["code"].get<std::string>();
+                    ui::SameLine();if(ui::SmallButton(on?"Sharing...###pass":"Share...###pass"))ui::OpenPopup("pass it on");
+                    if(ui::BeginPopup("pass it on")){
+                        char shown[64];snprintf(shown,sizeof shown,"%s",code.c_str());
+                        ui::SetNextItemWidth(26*em);ui::InputText("##code",shown,sizeof shown,ImGuiInputTextFlags_ReadOnly|ImGuiInputTextFlags_AutoSelectAll);
+                        ui::SameLine();if(ui::Button(copied==code?"Copied":"Copy")){ui::SetClipboardText(code.c_str());copied=code;}
+                        ui::PushTextWrapPos(ui::GetCursorPosX()+34*em);
+                        if(on){
+                            auto s=sharing?sharing->status(code):crane::ShareHost::Status{};
+                            if(s.guests)ui::Text("%d %s connected",s.guests,s.guests==1?"person":"people");
+                            else ui::TextDisabled("%s",s.ready?"Ready. Anyone with this code can get it from this computer while Crane is open.":s.trouble.empty()?"Connecting...":s.trouble.c_str());
+                            a[0]="unreshare";if(ui::Button("Stop sharing")){runner.send(a);ui::CloseCurrentPopup();}
+                        }else{
+                            ui::TextWrapped("%s",PassOnNote);
+                            a[0]="reshare";if(ui::Button("Share from this computer")){runner.send(a);ui::CloseCurrentPopup();}
+                        }
+                        ui::PopTextWrapPos();ui::EndPopup();
                     }
                 }
                 if(app.value("pending",false)){ui::SameLine();a[0]="activate";if(ui::SmallButton("Apply update"))runner.send(a);}
@@ -540,7 +804,7 @@ struct Packages final:module::Feature {
                     if(s.guests)ui::Text("%d %s connected",s.guests,s.guests==1?"person":"people");
                     else ui::TextDisabled("%s",s.ready?"Ready":s.trouble.empty()?"Connecting...":s.trouble.c_str());
                     if(ui::BeginPopupModal("Stop sharing?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-                        ui::TextUnformatted("This code will stop working for good, also for updates.\nCopies people already installed stay as they are.");
+                        ui::TextUnformatted("This computer will stop answering this code for good, so nobody gets updates through it.\nCopies people already installed stay as they are, and anyone who shares theirs can still pass that version on.");
                         if(ui::Button("Stop sharing",{9*em,0})){runner.send({"unshare",p["package"],p["branch"]});ui::CloseCurrentPopup();}
                         ui::SameLine();if(ui::Button("Cancel",{9*em,0}))ui::CloseCurrentPopup();
                         ui::EndPopup();
@@ -548,7 +812,7 @@ struct Packages final:module::Feature {
                 }
                 ui::PopID();
             }
-            module::note("A code works for anyone you give it to, and for later versions too, while Crane is open on this computer.");
+            module::note("A code works for anyone you give it to, and for later versions too, while Crane is open on this computer or on the computer of someone who shares their copy.");
         }
         if(review.is_object()&&!isCode(repo))reviewPart();
         ui::Spacing();
@@ -575,7 +839,8 @@ struct Packages final:module::Feature {
             module::installFolderField(review,installFolder,sizeof installFolder,folderPick);
             module::shortcutBoxes(review);
             ui::Spacing();
-            a.push_back(installFolder);a.push_back(module::shortcutChoice(review));
+            if(isCode(repo)){ui::Checkbox("Share it from this computer too, with the same code",&passOn);if(passOn)module::note(PassOnNote);ui::Spacing();}
+            a.push_back(installFolder);a.push_back(module::shortcutChoice(review));if(isCode(repo)&&passOn)a.push_back("share");
             button(review.value("installed",false)?"Update":"Install",a);a.resize(6);
             ui::SameLine();if(ui::Button("Cancel"))review=nullptr;
             if(review.is_object()&&ui::CollapsingHeader("Follow updates")){

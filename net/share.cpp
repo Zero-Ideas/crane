@@ -17,6 +17,9 @@ constexpr size_t Secret = 10, Print = 10, Slice = Bulk::PacketBytes - 5, MaxGues
 constexpr uint64_t DiskRead = 1 << 20, Fast = 1 << 20;
 const char* const Digits = "0123456789abcdefghjkmnpqrstvwxyz";       // no i, l, o or u
 std::atomic<bool> used{false};
+std::mutex refusedLock;
+struct Sharers { std::string last; std::vector<std::string> refused; };
+std::map<std::string, Sharers> sharers;                              // by code: the computers that answered for it
 
 std::string hexOf(const unsigned char* d, size_t n) { std::string s(n * 2 + 1, 0); sodium_bin2hex(s.data(), s.size(), d, n); s.pop_back(); return s; }
 std::string bytesOf(const std::string& code) { return codeBytes("pkg", Secret + Print, code); }
@@ -121,7 +124,14 @@ std::string codeBytes(const std::string& prefix, size_t bytes, const std::string
     }
     return out;
 }
-std::string newPackageCode(const std::string& root) {
+static std::string printOf(const std::string& root, const std::string& name) {
+    if (name.empty()) return root;
+    auto text = "Crane package\n" + root + "\n" + name;
+    unsigned char h[32]; crypto_generichash(h, sizeof h, (const unsigned char*)text.data(), text.size(), nullptr, 0);
+    return hexOf(h, sizeof h);
+}
+std::string newPackageCode(const std::string& fingerprint, const std::string& name) {
+    auto root = printOf(fingerprint, name);
     unsigned char raw[Secret + Print]; size_t n = 0;
     require(root.size() == 64 && sodium_hex2bin(raw + Secret, Print, root.data(), Print * 2, nullptr, &n, nullptr) == 0 && n == Print, "Invalid publisher key");
     randombytes_buf(raw, Secret);
@@ -131,9 +141,11 @@ std::string cleanPackageCode(const std::string& typed) {
     auto raw = codeBytes("pkg", Secret + Print, typed);
     return raw.empty() ? raw : codeText("pkg", raw);
 }
-bool codeMatchesRoot(const std::string& code, const std::string& root) {
+bool codeMatches(const std::string& code, const std::string& root, const std::string& name) {
     auto raw = bytesOf(code);
-    return raw.size() == Secret + Print && root.size() == 64 && hexOf((const unsigned char*)raw.data() + Secret, Print) == root.substr(0, Print * 2);
+    if (raw.size() != Secret + Print || root.size() != 64) return false;
+    auto print = hexOf((const unsigned char*)raw.data() + Secret, Print);
+    return print == printOf(root, name).substr(0, Print * 2) || print == root.substr(0, Print * 2);
 }
 
 // ---- the sharing side ----
@@ -176,6 +188,7 @@ struct ShareHost::Impl {
         std::shared_ptr<const Item> item;
         std::unique_ptr<Keys> keys;
         std::unique_ptr<Doorway> line; bool open = false;
+        std::string me;                                              // tells the computers at one door apart. Means nothing else
         Clock::time_point since{}, retry{};
         int failures = 0;
         std::list<std::unique_ptr<Guest>> guests;
@@ -223,7 +236,11 @@ struct ShareHost::Impl {
             if (next.contains(code)) continue;
             auto it = doors.find(code);
             auto d = it != doors.end() ? std::move(it->second) : std::make_unique<Door>();
-            if (!d->keys) d->keys = std::make_unique<Keys>(code);
+            if (!d->keys) {
+                d->keys = std::make_unique<Keys>(code);
+                unsigned char r[8]; randombytes_buf(r, sizeof r); d->me = hexOf(r, sizeof r);
+            }
+            if (d->item && d->item->revision != i.revision) if (d->line) d->line->send("at:" + std::to_string(i.revision));   // the door asks the newest copy first
             d->item = std::make_shared<const Item>(std::move(i));
             next[code] = std::move(d);
         }
@@ -242,7 +259,7 @@ struct ShareHost::Impl {
                 auto fail = [&] { d->line.reset(); d->open = false; d->retry = now + std::chrono::milliseconds(std::min(60000, 1000 << std::min(d->failures, 6)) + randombytes_uniform(1000)); ++d->failures; };
                 if (base.empty()) trouble = "Package codes need Crane's meeting point, which is turned off on this computer.";
                 else if (!d->line && now >= d->retry) {
-                    d->line = std::make_unique<Doorway>(base, "/v1/door/" + d->keys->door); d->since = now;
+                    d->line = std::make_unique<Doorway>(base, "/v1/door/" + d->keys->door + "?me=" + d->me + "&at=" + std::to_string(d->item->revision)); d->since = now;
                 }
                 if (d->line) {
                     d->open = d->line->open();
@@ -297,14 +314,42 @@ struct ShareGuest::Impl {
     explicit Impl(std::string c) : code(std::move(c)), keys(code) {}
     void check() { require(!*cancel, "Stopped"); }
 
+    std::string host;                                                // who answered
+    std::vector<std::string> failed;                                 // couldn't be reached just now. Asked again when nobody else is there
+
     void connect() {
-        link.reset(); used = true;
+        std::string why;
+        for (int tries = 0;; ++tries) {
+            bool nobody = false;
+            try { return reach(tries ? 60s : 30s, nobody); }
+            catch (const std::exception& e) {
+                bool known = !host.empty();
+                link.reset();
+                if (*cancel) throw;
+                if (nobody) {
+                    if (!failed.empty() && tries < 4) { failed.clear(); continue; }
+                    if (!why.empty()) throw std::runtime_error(why);
+                    throw;
+                }
+                why = e.what();
+                if (!known || tries >= 4) throw;                     // the meeting point itself, or enough tried
+                failed.push_back(host);
+            }
+        }
+    }
+    void reach(std::chrono::seconds patience, bool& nobody) {
+        link.reset(); used = true; host.clear();
         auto base = meetingPoint();
         require(!base.empty(), "Package codes need Crane's meeting point, which is turned off on this computer.");
+        auto except = failed; bool others = false;
+        { std::lock_guard l(refusedLock); for (auto& r : sharers[code].refused) { except.push_back(r); others = true; } }
         unsigned char r[16]; randombytes_buf(r, sizeof r); auto nonce = hexOf(r, sizeof r);
-        auto [status, sealed] = knock(base, keys.door, keys.lock({{"v", 1}, {"n", nonce}}), cancel);
+        auto [status, sealed] = knock(base, keys.door, keys.lock({{"v", 1}, {"n", nonce}}), cancel, except, &host);
         check();
-        require(status != 404, "Nobody is sharing this package right now. The person who gave you the code needs to have Crane open. If they do, check the code.");
+        nobody = status == 404;
+        { std::lock_guard l(refusedLock); sharers[code].last = host; }
+        if (nobody && others) throw NobodyElse("Nobody else is sharing this package right now.");
+        require(status != 404, "Nobody is sharing this package right now. Its publisher, or somebody else who shares their copy, needs to have Crane open. If they do, check the code.");
         require(status == 200, status == 504 || status == 503 ? "The computer that shares this package isn't answering. Try again in a moment." : "Could not reach the meeting point. Check your internet connection.");
         auto reply = keys.open(sealed);
         require(reply.is_object() && reply.value("n", "") == nonce, "The answer was not made for this code. Check the code.");
@@ -312,7 +357,7 @@ struct ShareGuest::Impl {
         about = reply.value("details", json::object());
         link = std::make_unique<Reading>();
         link->net = std::make_unique<Tunnel>(config(), reply.at("invite").get<std::string>(), link->v);
-        auto until = Clock::now() + 60s;
+        auto until = Clock::now() + patience;
         while (!link->up || !link->bulk.agreed()) {
             check();
             if (!link->tick()) std::this_thread::sleep_for(5ms);
@@ -367,6 +412,7 @@ struct ShareGuest::Impl {
             } catch (const std::exception&) {
                 bool had = bool(link);
                 link.reset();
+                if (had && !host.empty()) failed.push_back(host);               // another one can carry on from here
                 if (stopping || *cancel) throw;                                 // the caller's own reason, not the connection's
                 failures = progress ? 1 : failures + 1;
                 if (failures >= 4 || (!had && failures >= 2)) throw;
@@ -381,6 +427,14 @@ ShareGuest::ShareGuest(std::string typed, std::atomic<bool>* cancel) {
     p = std::make_unique<Impl>(code); if (cancel) p->cancel = cancel; p->connect();
 }
 ShareGuest::~ShareGuest() = default;
+bool ShareGuest::refuse(const std::string& code) {
+    std::lock_guard l(refusedLock);
+    auto it = sharers.find(code);
+    if (it == sharers.end() || it->second.last.empty() || it->second.refused.size() >= 8) return false;
+    it->second.refused.push_back(std::exchange(it->second.last, {}));
+    return true;
+}
+void ShareGuest::forgive(const std::string& code) { std::lock_guard l(refusedLock); sharers.erase(code); }
 json ShareGuest::details() const { return p->about; }
 bool ShareGuest::read(const std::string& path, const std::vector<Range>& ranges, uint64_t piece, const Got& got) { return p->read(path, ranges, piece, got); }
 }

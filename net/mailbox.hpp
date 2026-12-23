@@ -25,7 +25,9 @@ void roomDelete(const std::string& base,const std::string& room,const std::strin
 struct WebReply { long status=0; std::string body; int64_t version=0; };   // version: the answer's x-version header
 WebReply web(const std::string& method,const std::string& url,const std::string* body,long timeoutSeconds,std::atomic<bool>& cancel);
 // Knocks at a door and waits for the answer: the status (0 when the meeting point can't be reached) and what came back.
-std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message,std::atomic<bool>* cancel=nullptr);
+// Several can wait at one door: `except` passes over some of them, and `who` gets the name of the one that answered.
+std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message,std::atomic<bool>* cancel=nullptr,
+                                  const std::vector<std::string>& except={},std::string* who=nullptr);
 
 // One idle WebSocket to the meeting point, on its own thread. At a door every message names a knock in its first 16
 // characters, and so must the answer. With `text`, messages are JSON text, as hubs and inboxes speak.

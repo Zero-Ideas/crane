@@ -166,7 +166,7 @@ void downloadUpdate(const Update& u,tuf::Repository& repo,const tuf::Session& se
 }
 
 Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf::Session& session, release::ReleaseReader& reader, release::TargetSource& source,
-                          const std::string& package, const std::string& branch, const std::string& version, const fs::path& staging, bool allowDowngrade, const std::string& approvedReview, const fs::path& folder) {
+                          const std::string& package, const std::string& branch, const std::string& version, const fs::path& staging, bool allowDowngrade, const std::string& approvedReview, const fs::path& folder, const fs::path& keep) {
     auto f = fetchRelease(repo, session, reader, source, package, version);
     if (!approvedReview.empty() && reviewOf(f, package, version).digest != approvedReview)
         throw Error(Err::Stale, "this release changed since you reviewed it. Review it again", package);
@@ -198,6 +198,12 @@ Activation installRelease(PackageStore& store, tuf::Repository& repo, const tuf:
         repo.revalidate(f.resolved.build);
         source.commitCheck();
     }, folder);
+    if (!keep.empty() && tuf::validLogicalPath(f.resolved.build.path)) {   // failing to keep it is no reason to undo the installation
+        std::error_code ec;
+        auto to = keep / fs::u8path(f.resolved.build.path);
+        fs::create_directories(to.parent_path(), ec);
+        fs::rename(staged.file, to, ec);
+    }
     stager.discard(f.resolved.build);
     if (release::current) {                                  // a single file is copied, not unpacked: count it here
         auto s = release::current->snapshot();

@@ -90,6 +90,34 @@ def check_doors(base):
     while call("POST", door, b"still there?")[0] != 404:
         assert time.time() < until, "a door stays open after its owner left"
         time.sleep(0.5)
+
+    # Several wait at one door. The newest copy is asked first, a silent one is passed over, and a visitor can ask for others.
+    names = {who: os.urandom(8).hex() for who in ("old", "new", "mute")}
+    old, new = (Waiting(f"{door}?me={names[w]}&at={at}") for w, at in (("old", 3), ("new", 7)))
+
+    def ask(host, query=""):
+        visitor = threading.Thread(target=lambda: got.update(r=call("POST", door + query, b"who?")))
+        visitor.start()
+        _, data = host.read()
+        host.send(data[:16] + b"me")
+        visitor.join()
+        assert got["r"] == (200, b"me"), got["r"]
+
+    ask(new)
+    ask(old, "?not=" + names["new"])
+    assert call("POST", f"{door}?not={names['new']},{names['old']}", b"anyone else?")[0] == 404
+    again = Waiting(f"{door}?me={names['new']}&at=7")       # reconnected: the older connection is not asked any more
+    ask(again)
+    mute = Waiting(f"{door}?me={names['mute']}&at=9")
+    t = time.time()
+    ask(again)
+    assert 4 < time.time() - t < 12, "the next one is asked after a few seconds"
+    mute.close()
+    old.send(b"at:8")                                       # its copy was updated
+    time.sleep(1)
+    ask(old)
+    for w in old, new, again:
+        w.close()
     print(f"meeting point at {base}: doors OK")
 
 

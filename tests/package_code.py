@@ -1,4 +1,5 @@
-"""Package codes: Ann shares what she published, and Ben installs it with nothing but the code, straight from her computer."""
+"""Package codes: Ann shares what she published, and Ben installs it with nothing but the code, straight from her computer.
+Whoever installed it can then share it on under the same code, and nobody can pass off anything but what Ann signed."""
 import json, os, platform, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -36,7 +37,7 @@ with Tidy() as tmp:
     def run(who, *args, fail=False):
         return finish(start(who, *args), fail)
 
-    for who in "ann", "ben":
+    for who in "ann", "ben", "cem", "dan":
         run(who, "apply", run(who, "plan", "studio", "packages")["approval"], "studio", "packages")
     game = base / "game"
     (game / "data").mkdir(parents=True)
@@ -59,7 +60,7 @@ with Tidy() as tmp:
     host = start("ann", "share-serve", 90)
     until = time.time() + 20
     while not server.store.doors:
-        assert time.time() < until and host.poll() is None, "the door never opened"
+        assert time.time() < until and host.poll() is None, ("the door never opened", host.poll(), host.poll() is not None and host.communicate())
         time.sleep(0.1)
 
     # Typed in capitals with spaces, it still works, and shows what the package is before anything is installed.
@@ -94,20 +95,104 @@ with Tidy() as tmp:
     shares = home["ann"] / "studio/shares.json"
     run("ben", "studio-publish", json.dumps({**spec, "publisher": "Ben"}))
     (home["ben"] / "studio/shares.json").write_text(json.dumps({"ben.far-game/stable": code}))
-    thief = start("ben", "share-serve", 30)     # the newest one at the door is asked
-    before = next(iter(server.store.doors.values()))
-    while next(iter(server.store.doors.values()), before) is before:
-        time.sleep(0.1)
-    run("ann", "unshare", secret["id"], "stable")
-    assert "not signed by the person" in run("ann", "review-code", code, fail=True)
-    thief.kill(); thief.wait()
 
+    def waiting(n):
+        until = time.time() + 20
+        while sum(map(len, server.store.doors.values())) != n:
+            assert time.time() < until, (n, server.store.doors)
+            time.sleep(0.1)
+
+    def stop(p):
+        p.kill()
+        p.wait()
+
+    thief = start("ben", "share-serve", 90)
+    waiting(2)
+    for _ in range(3):          # with Ann there too, whoever is asked first, only hers is taken
+        assert run("ben", "review-code", code)["package"] == made["id"]
+    stop(host)
+    waiting(1)
+    assert "not signed by the person" in run("ann", "review-code", code, fail=True)
+    stop(thief)
+    waiting(0)
+    (home["ben"] / "studio/shares.json").unlink()
+    # Nor does it open anything else Ann signed.
+    real = shares.read_text()
+    shares.write_text(json.dumps({secret["id"] + "/stable": code}))
+    host = start("ann", "share-serve", 30)
+    waiting(1)
+    assert "not signed by the person" in run("ben", "review-code", code, fail=True)
+    stop(host)
+    shares.write_text(real)
+    waiting(0)
+
+    # Ann is gone. Ben shares his copy on: it is packed again from what he installed, and is exactly what Ann signed.
+    def app(who):
+        return next((a for a in run(who, "list") if a["package"] == made["id"]), None)
+
+    def ids(who):
+        a = app(who)
+        return [a["root"], a["publisher"], a["package"], a["branch"]]
+
+    def kept(who):
+        return [f for f in (next((base / who).rglob("features.json")).parent / "reshare").glob("*/targets/**/*") if f.stat().st_size > 1 << 20]
+
+    assert app("ben")["reshare"] == {"code": code, "on": False} and not kept("ben")
+    assert run("ben", "reshare", *ids("ben"))["code"] == code
+    assert app("ben")["reshare"]["on"]
+    signed = next(f for f in (home["ann"] / "studio/repository/targets" / made["id"] / "1.0.1").iterdir() if f.stat().st_size > 1 << 20)
+    assert [f.read_bytes() == signed.read_bytes() for f in kept("ben")] == [True]
+    ben = start("ben", "share-serve", 90)
+    waiting(1)
+
+    def get(who, *more):
+        r = run(who, "review-code", code)
+        place = base / ("Games of " + who)
+        run(who, "install", r["location"], r["anchor"], r["package"], r["branch"], r["approval"], place, *more)
+        for f in "data/big.bin", "read me.txt":
+            assert (place / "versions" / r["version"] / f).read_bytes() == (game / f).read_bytes(), f
+        return r["version"]
+
+    # Cem, who never met Ann's computer, gets it from Ben with Ann's code, and shares it on from the start.
+    assert get("cem", "", "share") == "1.0.1"
+    assert app("cem")["reshare"]["on"] and len(kept("cem")) == 1
+
+    # Ben's copy is damaged. Alone he can't give it to anyone; with Cem there too, the download is finished from Cem.
+    with open(kept("ben")[0], "r+b") as f:
+        f.seek(20 << 20)
+        f.write(b"not what Ann signed")
+    review = run("dan", "review-code", code)
+    where = [review["location"], review["anchor"], review["package"], review["branch"], review["approval"], base / "Games of dan"]
+    assert "verification" in run("dan", "install", *where, fail=True) and not app("dan")
+    cem = start("cem", "share-serve", 90)
+    waiting(2)
+    assert get("dan") == "1.0.1"
+    stop(ben)
+    waiting(1)
+
+    # Ann is back with a new version: people are sent to her first. Cem's update is shared on by itself.
+    (game / "read me.txt").write_text("hello once more")
+    run("ann", "studio-publish", json.dumps({**made, "version": "1.0.2"}))
+    host = start("ann", "share-serve", 90)
+    waiting(2)
+    assert get("dan") == "1.0.2"
+    assert get("cem") == "1.0.2" and app("cem")["reshare"]["on"] and len(kept("cem")) == 1
+    assert "1.0.2" in str(kept("cem")[0])
+
+    # Ann stops, and Cem still has it. When Cem stops or removes it, nothing is left behind.
     run("ann", "unshare", made["id"], "stable")
+    waiting(1)
+    assert run("ben", "review-code", code)["version"] == "1.0.2"
+    run("cem", "unreshare", *ids("cem"))
+    waiting(0)
+    assert not app("cem")["reshare"]["on"] and not kept("cem")
+    run("cem", "reshare", *ids("cem"))
+    assert len(kept("cem")) == 1
+    run("cem", "uninstall", *ids("cem"), "--confirm")
+    assert not kept("cem") and json.loads(next((base / "cem").rglob("reshare/index.json")).read_text()) == {}
+    stop(cem)
+
     assert json.loads(shares.read_text()) == {}
-    until = time.time() + 20
-    while server.store.doors:
-        assert time.time() < until, "still shared"
-        time.sleep(0.1)
     assert "Nobody is sharing" in run("ben", "review-code", code, fail=True)
     host.kill(); host.wait()
     for log in base.rglob("*.log"):

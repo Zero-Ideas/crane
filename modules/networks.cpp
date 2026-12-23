@@ -1554,7 +1554,7 @@ struct Networks final:module::Feature {
             if(owner){
                 ui::SeparatorText("Share a package from your library");
                 if(library.empty()){
-                    note("Packages you've published with Studio or installed with the Packages tab can be shared here. Members get the ones you published straight from this computer, while Crane is open.");
+                    note("Packages you've published with Studio or installed with the Packages tab can be shared here. Members get the ones you published straight from this computer while Crane is open, or from anyone who shares their copy.");
                     ui::BeginDisabled(runner.busy());if(ui::SmallButton("Look in my library"))runner.send({"network-library"});ui::EndDisabled();
                 }else{
                     ui::SetNextItemWidth(14*em);ui::InputTextWithHint("##cat","Category (Games, Tools...)",categoryBuf,sizeof categoryBuf);
