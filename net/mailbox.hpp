@@ -21,14 +21,17 @@ std::string meetingPoint();
 void roomPut(const std::string& base,const std::string& room,const std::string& key,const std::string& data,int ttlSeconds);
 std::map<std::string,std::string> roomList(const std::string& base,const std::string& room);
 void roomDelete(const std::string& base,const std::string& room,const std::string& key);
+// One request, for callers with a thread of their own. Setting `cancel` ends it at once. Status 0: no connection.
+struct WebReply { long status=0; std::string body; int64_t version=0; };   // version: the answer's x-version header
+WebReply web(const std::string& method,const std::string& url,const std::string* body,long timeoutSeconds,std::atomic<bool>& cancel);
 // Knocks at a door and waits for the answer: the status (0 when the meeting point can't be reached) and what came back.
-std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message);
+std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message,std::atomic<bool>* cancel=nullptr);
 
-// Waits at a door for knocks, on its own thread: one idle WebSocket. Each message names a knock in its first 16
-// characters, and so must the answer.
+// One idle WebSocket to the meeting point, on its own thread. At a door every message names a knock in its first 16
+// characters, and so must the answer. With `text`, messages are JSON text, as hubs and inboxes speak.
 class Doorway {
 public:
-    Doorway(std::string base,std::string door);
+    Doorway(std::string base,std::string path,bool text=false);
     ~Doorway();
     Doorway(const Doorway&)=delete;
     Doorway& operator=(const Doorway&)=delete;

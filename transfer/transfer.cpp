@@ -127,6 +127,7 @@ struct Meter {
         v.speed=sec>0&&bytes>first.bytes?(bytes-first.bytes)/sec:0;
     }
 };
+}
 void markInternet(const fs::path& file) {
 #ifdef _WIN32
     std::ofstream zone(fs::path(file.wstring()+L":Zone.Identifier"),std::ios::binary);
@@ -140,7 +141,6 @@ void markInternet(const fs::path& file) {
 #else
     (void)file;
 #endif
-}
 }
 
 bool safePath(const std::string& s) {

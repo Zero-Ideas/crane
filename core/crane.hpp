@@ -74,6 +74,7 @@ public:
     bool host() const;
 };
 bool safePath(const std::string& p);
+void markInternet(const fs::path& file);   // so the system warns before running something that was received
 class Peer {
     struct Impl;
 public:

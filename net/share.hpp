@@ -9,6 +9,7 @@
 // one-time invite back, and connects with it as people do (Tunnel, and Bulk for speed). It can then only read: the
 // owner's `read` decides what exists. Everything read is checked against signed metadata by the caller.
 #include "json.hpp"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -17,6 +18,9 @@
 #include <vector>
 
 namespace crane {
+// Codes people copy: a prefix and groups of 8 characters. Reading one forgives capitals, spaces and lookalike letters.
+std::string codeText(const std::string& prefix, const std::string& bytes);
+std::string codeBytes(const std::string& prefix, size_t bytes, const std::string& typed);   // empty when it isn't one
 std::string newPackageCode(const std::string& rootFingerprint);      // the fingerprint in hex
 std::string cleanPackageCode(const std::string& typed);              // as newPackageCode wrote it, or empty when it isn't one
 bool codeMatchesRoot(const std::string& code, const std::string& rootFingerprint);
@@ -45,9 +49,9 @@ private:
 // The other end. Calls block, and throw std::runtime_error with a sentence for the user.
 class ShareGuest {
 public:
-    struct Range { uint64_t offset = 0, length = 0; };
+    struct Range { uint64_t offset = 0, length = 0; std::string path; };   // no path: the one given to read()
     using Got = std::function<void(size_t range, uint64_t at, std::string bytes)>;   // `at` counts from the range's start
-    explicit ShareGuest(std::string code);                           // connects
+    explicit ShareGuest(std::string code, std::atomic<bool>* cancel = nullptr);   // connects. Setting `cancel` ends any call
     ~ShareGuest();
     nlohmann::json details() const;
     // Hands over every range in pieces of `piece` bytes, reconnecting when the connection drops. False: no such file.

@@ -36,11 +36,21 @@ With the Networks module, the Networks tab lists your networks down the left, li
 2. In the network's **Invite** tab, **Invite someone** gives a one-use code. Send it to one person.
 3. They paste it under **Join with a code**. You see "Someone used your invite code" (also as a small window when the tab is hidden) and click **Let them in**. They are a member. Nothing else changes hands: the private invitation, their request and the network's signed history travel sealed through the meeting point, and Crane deletes the temporary files it makes. Keep Crane open on both sides until it finishes; open invites carry on after a restart. A code works once, for 24 hours.
 4. **Overview** shows announcements, newest first, with one scrolling tab per channel. **Members** lists who is in, with a search box and a green dot for anyone online. Owners can remove members there. **Packages** lists the packages the owner has shared, by category, and **Get** installs one through the Packages module after showing what it is. **Admin** posts announcements to a channel and manages keys. **Advanced** keeps the file-based tools for offline exchange. `CraneLauncher network-share`, `network-redeem`, `network-check`, `network-let-in` and `network-cancel-invite` do the same from a terminal.
-5. **Visible to members**, at the top of each network, is off by default. While it is off nobody sees that you are online, but you can still see others and receive files. Click your name at the bottom of the sidebar to choose the name members see.
-6. Right-click a member to **Send files…**, **Send a folder…** or **Add friend**. Friends appear in the sidebar. The other person gets an Accept/Decline prompt. The files go directly over a private tunnel and land in their received cache. Only the offer (sealed to the recipient's key) goes through the meeting point.
-7. Owners share a package from the **Packages** tab: anything published with Studio or installed with the Packages tab can be added with a category. Members install it from the same signed source, or straight from the owner's computer (while Crane is open there) when the owner published it.
+5. **Visible to members**, at the top of each network, is off by default. While it is off, members don't see that you are online, though you can still see others. Click your name at the bottom of the sidebar to choose the name people see.
+6. Owners share a package from the **Packages** tab: anything published with Studio or installed with the Packages tab can be added with a category. Members install it from the same signed source, or straight from the owner's computer (while Crane is open there) when the owner published it.
 
-Online status, file offers and package lists use the meeting point's short-lived rooms. Each room is named and encrypted with a key that only holders of the network's history can work out. Every entry is signed by a member's device key and checked against the member list.
+Networks keep themselves current. Announcements, packages and member changes reach everyone who has Crane open within a second or so, and everyone else when they next open it, even if the owner is offline by then. The signed history is kept, encrypted, at the meeting point under a name and key that only holders of the history can work out, and every change is still checked against the owner's signature. A copy unused for 180 days is deleted there. Someone removed from a network keeps the key to its history, so treat announcements as readable by former members.
+
+## Friends, messages and files
+
+Friends are in the sidebar of the Networks tab, and don't have to share a network with you.
+
+- **Adding a friend.** Click **+ Add a friend** and enter their friend code (yours is on the same page), or **Add friend** next to someone in a network's Members list. They have to accept. Declining isn't reported to the person who asked.
+- **Messages** are signed by the sender and encrypted so that only the receiver can read them. They arrive at once, or when your friend next opens Crane: the meeting point holds them for up to 30 days. Each one shows whether it was sent and delivered. The history is stored unencrypted in the profile's `people` folder on each computer.
+- **Files and folders** go straight from one computer to the other. The receiver chooses **Download** or **Decline** in the chat. Both need Crane open at the same time; a download that is cut off carries on where it stopped. The offer lasts 30 days, and the files must stay where they are, unchanged, until then.
+- Friends see when your Crane is open. **Visible to members** doesn't change that.
+
+From a terminal: `CraneLauncher network-people`, `network-friend-add <code>`, `network-friend-answer <request> yes|no`, `network-friend-remove`, `network-message <friend> <text>`, `network-messages <friend>`, `network-send-files <friend> <paths>`, `network-take-files <friend> <message>`, `network-stop-files`. `network-live <seconds>` stays connected, as the window does.
 
 ## Publishing a program or files
 

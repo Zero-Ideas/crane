@@ -51,34 +51,10 @@ try:
         assert [shown["you"]] == shown["members"][0]["devices"], shown
         assert run("network-overview", user="bob")[0]["owner"] is False
 
-        # People: names, visibility (off by default), presence, private file offers and friends.
+        # Names, and being hidden by default. Friends and messages: people.py.
         run("network-set-name", "Alice")
         run("network-set-name", "Bob", user="bob")
         assert run("network-me")["visible"] == {}
-        assert run("network-announce", net)["visible"] is False
-        assert run("network-online", net, user="bob") == [], "nobody is visible by default"
-        run("network-visibility", net, "on")
-        seen = run("network-online", net, user="bob")
-        assert [(p["name"], p["you"]) for p in seen] == [("Alice", False)], seen
-        alice_key = seen[0]["device"]
-        assert alice_key == run("network-show", net)["admin"]
-        run("network-visibility", net, "on", user="bob")
-        both = sorted((p["name"], p["you"]) for p in run("network-online", net))
-        assert both == [("Alice", True), ("Bob", False)], both
-        run("network-visibility", net, "off")
-        assert [p["name"] for p in run("network-online", net, user="bob")] == ["Bob"]
-        bob_key = shown["you"]
-        files = json.dumps([{"name": "holiday.jpg", "bytes": 2048}])
-        run("network-dm-offer", net, bob_key, "00000000-0000-4000-8000-000000000000", files)
-        inbox = run("network-inbox", net, user="bob")
-        assert len(inbox) == 1 and inbox[0]["name"] == "Alice" and inbox[0]["from"] == alice_key, inbox
-        assert inbox[0]["files"][0]["name"] == "holiday.jpg" and inbox[0]["network"] == net
-        assert run("network-inbox", net, user="bob") == [], "an offer is read once"
-        assert run("network-inbox", net) == [], "nothing for Alice"
-        run("network-dm-offer", net, "ab" * 32, "x", files, fail=True)   # not a member
-        friends = run("network-friend", net, alice_key, "Alice", "add", user="bob")["friends"]
-        assert friends == [{"device": alice_key, "name": "Alice", "network": net}], friends
-        assert run("network-friend", net, alice_key, "Alice", "remove", user="bob")["friends"] == []
 
         # The package catalog: categories and where members fetch each package.
         root_file = base / "root.json"

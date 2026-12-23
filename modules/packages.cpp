@@ -80,7 +80,7 @@ struct SharedRepository final:release::Remote {
     }
     void readRanges(const std::string& path,const std::vector<Range>& ranges,uint64_t piece,const std::function<void(uint64_t,std::string)>& got)override{
         std::vector<crane::ShareGuest::Range> want;
-        for(auto& r:ranges)want.push_back({r.offset,r.length});
+        for(auto& r:ranges)want.push_back({r.offset,r.length,{}});
         bool found=false,theirs=false;
         try{found=guest.read("targets/"+path,want,piece,[&](size_t i,uint64_t at,std::string b){theirs=true;got(ranges[i].offset+at,std::move(b));theirs=false;});}
         catch(const std::exception& e){if(theirs)throw;throw lost(e);}

@@ -19,15 +19,7 @@ const char* const Digits = "0123456789abcdefghjkmnpqrstvwxyz";       // no i, l,
 std::atomic<bool> used{false};
 
 std::string hexOf(const unsigned char* d, size_t n) { std::string s(n * 2 + 1, 0); sodium_bin2hex(s.data(), s.size(), d, n); s.pop_back(); return s; }
-std::string bytesOf(const std::string& code) {                       // the 20 bytes of a clean code
-    std::string out; unsigned bits = 0, have = 0;
-    for (size_t i = 4; i < code.size(); ++i) {
-        if (code[i] == '-') continue;
-        bits = bits << 5 | unsigned(std::strchr(Digits, code[i]) - Digits); have += 5;
-        if (have >= 8) { have -= 8; out += char(bits >> have & 255); }
-    }
-    return out;
-}
+std::string bytesOf(const std::string& code) { return codeBytes("pkg", Secret + Print, code); }
 struct Keys {
     std::string door;
     unsigned char seal[32];
@@ -108,33 +100,36 @@ Config config() { Config c; c.name = "Package"; c.ice = shareIce(); return c; }
 std::string shareIce() { auto* v = std::getenv("CRANE_LOOPBACK_ONLY"); return v && std::string(v) == "1" ? "" : DefaultIce; }
 void shareCleanup() { if (used.exchange(false)) rtcCleanup(); }
 
+std::string codeText(const std::string& prefix, const std::string& bytes) {
+    std::string out = prefix; unsigned bits = 0, have = 0; int count = 0;
+    auto put = [&](unsigned v) { if (count++ % 8 == 0) out += '-'; out += Digits[v & 31]; };
+    for (unsigned char b : bytes) { bits = bits << 8 | b; have += 8; while (have >= 5) { have -= 5; put(bits >> have); } }
+    if (have) put(bits << (5 - have));
+    return out;
+}
+std::string codeBytes(const std::string& prefix, size_t bytes, const std::string& typed) {
+    std::string s;
+    for (char c : typed) { c = (char)tolower((unsigned char)c); if (c != '-' && !isspace((unsigned char)c)) s += c; }
+    if (!s.starts_with(prefix) || s.size() != prefix.size() + (bytes * 8 + 4) / 5) return {};
+    std::string out; unsigned bits = 0, have = 0;
+    for (size_t i = prefix.size(); i < s.size(); ++i) {
+        char c = s[i] == 'o' ? '0' : s[i] == 'i' || s[i] == 'l' ? '1' : s[i];
+        auto* at = c ? std::strchr(Digits, c) : nullptr;
+        if (!at) return {};
+        bits = bits << 5 | unsigned(at - Digits); have += 5;
+        if (have >= 8) { have -= 8; out += char(bits >> have & 255); }
+    }
+    return out;
+}
 std::string newPackageCode(const std::string& root) {
     unsigned char raw[Secret + Print]; size_t n = 0;
     require(root.size() == 64 && sodium_hex2bin(raw + Secret, Print, root.data(), Print * 2, nullptr, &n, nullptr) == 0 && n == Print, "Invalid publisher key");
     randombytes_buf(raw, Secret);
-    std::string out = "pkg"; unsigned bits = 0, have = 0; int count = 0;
-    for (auto b : raw) {
-        bits = bits << 8 | b; have += 8;
-        while (have >= 5) { if (count++ % 8 == 0) out += '-'; have -= 5; out += Digits[bits >> have & 31]; }
-    }
-    return out;
+    return codeText("pkg", std::string((char*)raw, sizeof raw));
 }
 std::string cleanPackageCode(const std::string& typed) {
-    std::string s;
-    for (char c : typed) {
-        c = (char)tolower((unsigned char)c);
-        if (c == '-' || isspace((unsigned char)c)) continue;
-        s += c;
-    }
-    if (s.size() != 35 || !s.starts_with("pkg")) return {};
-    std::string out = "pkg";
-    for (size_t i = 3; i < s.size(); ++i) {
-        char c = s[i] == 'o' ? '0' : s[i] == 'i' || s[i] == 'l' ? '1' : s[i];
-        if (!c || !std::strchr(Digits, c)) return {};
-        if ((i - 3) % 8 == 0) out += '-';
-        out += c;
-    }
-    return out;
+    auto raw = codeBytes("pkg", Secret + Print, typed);
+    return raw.empty() ? raw : codeText("pkg", raw);
 }
 bool codeMatchesRoot(const std::string& code, const std::string& root) {
     auto raw = bytesOf(code);
@@ -247,7 +242,7 @@ struct ShareHost::Impl {
                 auto fail = [&] { d->line.reset(); d->open = false; d->retry = now + std::chrono::milliseconds(std::min(60000, 1000 << std::min(d->failures, 6)) + randombytes_uniform(1000)); ++d->failures; };
                 if (base.empty()) trouble = "Package codes need Crane's meeting point, which is turned off on this computer.";
                 else if (!d->line && now >= d->retry) {
-                    d->line = std::make_unique<Doorway>(base, d->keys->door); d->since = now;
+                    d->line = std::make_unique<Doorway>(base, "/v1/door/" + d->keys->door); d->since = now;
                 }
                 if (d->line) {
                     d->open = d->line->open();
@@ -298,14 +293,17 @@ struct ShareGuest::Impl {
     std::unique_ptr<Reading> link;
     uint32_t nextId = 0;
     FastTimer timer;
+    std::atomic<bool> never{false}, *cancel = &never;
     explicit Impl(std::string c) : code(std::move(c)), keys(code) {}
+    void check() { require(!*cancel, "Stopped"); }
 
     void connect() {
         link.reset(); used = true;
         auto base = meetingPoint();
         require(!base.empty(), "Package codes need Crane's meeting point, which is turned off on this computer.");
         unsigned char r[16]; randombytes_buf(r, sizeof r); auto nonce = hexOf(r, sizeof r);
-        auto [status, sealed] = knock(base, keys.door, keys.lock({{"v", 1}, {"n", nonce}}));
+        auto [status, sealed] = knock(base, keys.door, keys.lock({{"v", 1}, {"n", nonce}}), cancel);
+        check();
         require(status != 404, "Nobody is sharing this package right now. The person who gave you the code needs to have Crane open. If they do, check the code.");
         require(status == 200, status == 504 || status == 503 ? "The computer that shares this package isn't answering. Try again in a moment." : "Could not reach the meeting point. Check your internet connection.");
         auto reply = keys.open(sealed);
@@ -316,6 +314,7 @@ struct ShareGuest::Impl {
         link->net = std::make_unique<Tunnel>(config(), reply.at("invite").get<std::string>(), link->v);
         auto until = Clock::now() + 60s;
         while (!link->up || !link->bulk.agreed()) {
+            check();
             if (!link->tick()) std::this_thread::sleep_for(5ms);
             require(Clock::now() < until, "Could not connect to the computer that shares this package. A strict firewall or router may be in the way.");
         }
@@ -353,11 +352,12 @@ struct ShareGuest::Impl {
                 for (size_t i = 0; i < ranges.size(); ++i) if (!over[i]) ++left;
                 auto heard = Clock::now();
                 while (left) {
+                    check();
                     // A bounded number at a time, so a long list never piles up at the other end.
                     for (; next < ranges.size() && link->pending.size() < 512; ++next) {
                         if (over[next]) continue;
                         link->pending[++nextId] = {next, {}};
-                        link->say({{"op", "read"}, {"id", nextId}, {"path", path}, {"at", ranges[next].offset + done[next]}, {"n", ranges[next].length - done[next]}, {"fast", total >= Fast}});
+                        link->say({{"op", "read"}, {"id", nextId}, {"path", ranges[next].path.empty() ? path : ranges[next].path}, {"at", ranges[next].offset + done[next]}, {"n", ranges[next].length - done[next]}, {"fast", total >= Fast}});
                     }
                     if (link->tick()) heard = Clock::now(); else std::this_thread::sleep_for(1ms);
                     require(Clock::now() - heard < 45s, "The other computer stopped answering");
@@ -367,7 +367,7 @@ struct ShareGuest::Impl {
             } catch (const std::exception&) {
                 bool had = bool(link);
                 link.reset();
-                if (stopping) throw;                                 // the caller's own reason, not the connection's
+                if (stopping || *cancel) throw;                                 // the caller's own reason, not the connection's
                 failures = progress ? 1 : failures + 1;
                 if (failures >= 4 || (!had && failures >= 2)) throw;
                 std::this_thread::sleep_for(500ms * failures);
@@ -375,10 +375,10 @@ struct ShareGuest::Impl {
         }
     }
 };
-ShareGuest::ShareGuest(std::string typed) {
+ShareGuest::ShareGuest(std::string typed, std::atomic<bool>* cancel) {
     auto code = cleanPackageCode(typed);
     require(!code.empty(), "Check the package code. It starts with pkg- and has 32 more characters.");
-    p = std::make_unique<Impl>(code); p->connect();
+    p = std::make_unique<Impl>(code); if (cancel) p->cancel = cancel; p->connect();
 }
 ShareGuest::~ShareGuest() = default;
 json ShareGuest::details() const { return p->about; }

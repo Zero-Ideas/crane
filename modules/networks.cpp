@@ -7,6 +7,8 @@
 #include "network.hpp"
 #include "ipc.hpp"
 #include "mailbox.hpp"
+#include "people.hpp"
+#include "cache.hpp"
 #include <array>
 #include <atomic>
 #include <ctime>
@@ -127,8 +129,20 @@ struct Scratch {
 
 struct Networks final:module::Feature {
     fs::path home=module::featureHome;
-    Networks(){invites::quitting=false;}
-    ~Networks()override{invites::quitting=true;}
+    struct Cleanup{~Cleanup(){crane::shareCleanup();}} cleanup;   // first in, last out: after every thread below
+    std::unique_ptr<social::People> folks;
+    Networks(){
+        invites::quitting=false;
+        folks=std::make_unique<social::People>(home,module::engineHome,social::Hooks{
+            [this](const Args& a){return local(a);},
+            [this](const std::string& net)->std::unique_ptr<social::Key>{
+                auto id=identity(net);if(!id)return nullptr;
+                auto k=std::make_unique<social::Key>();k->pub=id->pub;k->sk=id->sk;sodium_memzero(id->sk.data(),id->sk.size());return k;
+            },
+            [this](const std::string& net){return speakers(net);},[this](const std::string& net){return roomKey(net);},
+            [this]{return me();},[this](const std::string& net){return owns(net);}},invites::quitting);
+    }
+    ~Networks()override{invites::quitting=true;folks->finish();}
     json run(const Args& a)override{
         check(!a.empty()&&a[0].starts_with("network-"),"Unknown network command");
         if(auto r=byCode(a))return *r;
@@ -238,7 +252,7 @@ struct Networks final:module::Feature {
         dropInvite(id);r["stage"]="joined";
         return view(r);
     }
-    // ---- People and packages: who you are in each network, who is online, private file offers, the catalog ----
+    // ---- People and packages: who you are in each network, friends (people.hpp), the catalog ----
     fs::path mePath() const {return home/"networks-me.json";}
     json me(){
         json j;
@@ -246,7 +260,6 @@ struct Networks final:module::Feature {
         if(!j.is_object())j=json::object();
         if(!j.contains("name")||!j["name"].is_string())j["name"]="";
         if(!j.contains("visible")||!j["visible"].is_object())j["visible"]=json::object();
-        if(!j.contains("friends")||!j["friends"].is_array())j["friends"]=json::array();
         return j;
     }
     json chainOf(const std::string& net){return json::parse(read(home/"networks"/net/"state.json",16<<20)).at("chain");}
@@ -295,39 +308,6 @@ struct Networks final:module::Feature {
         crypto_generichash(k.data(),k.size(),(const unsigned char*)m.data(),m.size(),nullptr,0);
         return k;
     }
-    static std::string roomOf(const std::array<unsigned char,32>& k,const std::string& purpose){
-        unsigned char id[32];
-        crypto_generichash(id,32,(const unsigned char*)purpose.data(),purpose.size(),k.data(),k.size());
-        return tuf::toHex(id,32);
-    }
-    static std::string lock(const std::string& plain,const std::array<unsigned char,32>& k){
-        std::string out(crypto_secretbox_NONCEBYTES+crypto_secretbox_MACBYTES+plain.size(),'\0');
-        auto b=(unsigned char*)out.data();
-        randombytes_buf(b,crypto_secretbox_NONCEBYTES);
-        crypto_secretbox_easy(b+crypto_secretbox_NONCEBYTES,(const unsigned char*)plain.data(),plain.size(),b,k.data());
-        return out;
-    }
-    static std::optional<std::string> unlock(const std::string& msg,const std::array<unsigned char,32>& k){
-        constexpr size_t head=crypto_secretbox_NONCEBYTES+crypto_secretbox_MACBYTES;
-        if(msg.size()<head)return std::nullopt;
-        std::string plain(msg.size()-head,'\0');
-        auto b=(const unsigned char*)msg.data();
-        if(crypto_secretbox_open_easy((unsigned char*)plain.data(),b+crypto_secretbox_NONCEBYTES,msg.size()-crypto_secretbox_NONCEBYTES,b,k.data())!=0)return std::nullopt;
-        return plain;
-    }
-    static std::string signHex(const std::string& msg,const Identity& id){
-        unsigned char sig[64];
-        crypto_sign_detached(sig,nullptr,(const unsigned char*)msg.data(),msg.size(),id.sk.data());
-        return tuf::toHex(sig,64);
-    }
-    static bool fromHex(const std::string& hex,unsigned char* out,size_t n){
-        size_t got=0;
-        return hex.size()==n*2&&sodium_hex2bin(out,n,hex.data(),hex.size(),nullptr,&got,nullptr)==0&&got==n;
-    }
-    static bool verified(const std::string& msg,const std::string& sig,const std::string& pub){
-        unsigned char s[64],k[32];
-        return fromHex(sig,s,64)&&fromHex(pub,k,32)&&crypto_sign_verify_detached(s,(const unsigned char*)msg.data(),msg.size(),k)==0;
-    }
     // The newest catalog entry for each package, with the fields replicas keep but do not interpret.
     std::vector<json> bindings(const std::string& net){
         std::vector<json> out;
@@ -352,88 +332,33 @@ struct Networks final:module::Feature {
         }
         if(cmd=="network-visibility"){
             auto n=net();check(a.size()>=3&&(a[2]=="on"||a[2]=="off"),"Choose on or off");
-            auto m=me();m["visible"][n]=a[2]=="on";save(mePath(),m);
-            try{run({"network-announce",n});}catch(const std::exception&){}   // show or hide at once; the next beat retries
-            return m;
+            auto m=me();m["visible"][n]=a[2]=="on";save(mePath(),m);return m;   // the live connection notices
         }
-        if(cmd=="network-friend"){
-            auto n=net();check(a.size()>=5&&(a[4]=="add"||a[4]=="remove"),"Choose add or remove");
-            auto m=me();auto& f=m["friends"];
-            f.erase(std::remove_if(f.begin(),f.end(),[&](const json& x){return x.value("device","")==a[2];}),f.end());
-            if(a[4]=="add")f.push_back({{"device",a[2]},{"name",a[3].substr(0,48)},{"network",n}});
-            save(mePath(),m);return m;
+        // Friends, messages and files between them. These work without the window; "network-live" keeps the live part
+        // running for some seconds, which the window does by itself.
+        auto arg=[&](size_t i,const char* what){check(a.size()>i&&!a[i].empty(),what);return a[i];};
+        if(cmd=="network-people")return folks->view();
+        if(cmd=="network-friend-add"){
+            if(a.size()>2)return folks->request(arg(2,"Choose a member"),net(),a.size()>3?a[3]:"");
+            return folks->request(social::People::keyOf(arg(1,"Enter a friend code")));
         }
-        if(cmd=="network-announce"){
-            auto n=net();
-            auto id=identity(n);check(id.has_value(),"This device has no key in that network");
-            auto k=roomKey(n);auto room=roomOf(k,"Crane v2 presence");auto url=invites::point();
-            auto m=me();
-            if(!m["visible"].value(n,false)){crane::roomDelete(url,room,id->pub);return json{{"visible",false}};}
-            std::string name=m["name"];
-            json body{{"device",id->pub},{"name",name},{"time",now}};
-            body["sig"]=signHex("crane-presence\n"+n+"\n"+id->pub+"\n"+name+"\n"+std::to_string(now),*id);
-            crane::roomPut(url,room,id->pub,lock(body.dump(),k),120);
-            return json{{"visible",true}};
+        if(cmd=="network-friend-answer")return folks->answer(arg(1,"Choose a request"),arg(2,"Choose yes or no")=="yes");
+        if(cmd=="network-friend-cancel")return folks->cancel(arg(1,"Choose a request"));
+        if(cmd=="network-friend-remove")return folks->remove(arg(1,"Choose a friend"));
+        if(cmd=="network-message")return folks->say(arg(1,"Choose a friend"),arg(2,"Write a message first"));
+        if(cmd=="network-messages")return folks->chat(arg(1,"Choose a friend"));
+        if(cmd=="network-send-files"){
+            std::vector<fs::path> paths;for(size_t i=2;i<a.size();++i)paths.push_back(fs::u8path(a[i]));
+            return folks->sendFiles(arg(1,"Choose a friend"),paths);
         }
-        if(cmd=="network-online"){
-            auto n=net();
-            auto k=roomKey(n);auto url=invites::point();
-            auto entries=crane::roomList(url,roomOf(k,"Crane v2 presence"));
-            auto allowed=speakers(n);
-            auto mine=identity(n);
-            json list=json::array();
-            for(auto& [key,data]:entries){
-                auto plain=unlock(data,k);if(!plain)continue;
-                auto b=json::parse(*plain,nullptr,false);
-                if(!b.is_object()||!b["device"].is_string()||!b["name"].is_string()||!b["time"].is_number_integer()||!b["sig"].is_string())continue;
-                std::string device=b["device"],name=b["name"];int64_t t=b["time"];
-                if(device!=key||!allowed.count(device)||std::llabs(now-t)>300)continue;
-                if(!verified("crane-presence\n"+n+"\n"+device+"\n"+name+"\n"+std::to_string(t),b["sig"],device))continue;
-                list.push_back({{"device",device},{"name",name.substr(0,48)},{"you",mine&&mine->pub==device}});
-            }
-            return list;
-        }
-        if(cmd=="network-dm-offer"){
-            auto n=net();check(a.size()>=5,"Choose who and what");
-            auto id=identity(n);check(id.has_value(),"This device has no key in that network");
-            check(speakers(n).count(a[2]),"They're not in this network");
-            unsigned char pk[32],curve[32];
-            check(fromHex(a[2],pk,32)&&crypto_sign_ed25519_pk_to_curve25519(curve,pk)==0,"That device key is not valid");
-            json body{{"from",id->pub},{"name",me()["name"]},{"net",n},{"code",a[3]},{"files",json::parse(a[4])},{"time",now}};
-            auto text=body.dump();
-            auto plain=json{{"body",text},{"sig",signHex("crane-offer\n"+text,*id)}}.dump();
-            std::string sealed(crypto_box_SEALBYTES+plain.size(),'\0');
-            crypto_box_seal((unsigned char*)sealed.data(),(const unsigned char*)plain.data(),plain.size(),curve);
-            check(sealed.size()<=8000,"Too many names to list. Put the files in a folder and send that.");
-            unsigned char r[12];randombytes_buf(r,sizeof r);
-            crane::roomPut(invites::point(),roomOf(roomKey(n),"Crane v2 inbox "+a[2]),tuf::toHex(r,sizeof r),sealed,900);
-            return json{{"sent",true}};
-        }
-        if(cmd=="network-inbox"){
-            auto n=net();
-            auto id=identity(n);if(!id)return json::array();
-            auto k=roomKey(n);auto url=invites::point();auto room=roomOf(k,"Crane v2 inbox "+id->pub);
-            auto entries=crane::roomList(url,room);
-            json list=json::array();
-            if(entries.empty())return list;
-            unsigned char pk[32],cpk[32],csk[32];
-            check(fromHex(id->pub,pk,32)&&crypto_sign_ed25519_pk_to_curve25519(cpk,pk)==0&&crypto_sign_ed25519_sk_to_curve25519(csk,id->sk.data())==0,"Damaged device key");
-            auto allowed=speakers(n);
-            for(auto& [key,data]:entries){
-                crane::roomDelete(url,room,key);   // read once
-                if(data.size()<=crypto_box_SEALBYTES)continue;
-                std::string plain(data.size()-crypto_box_SEALBYTES,'\0');
-                if(crypto_box_seal_open((unsigned char*)plain.data(),(const unsigned char*)data.data(),data.size(),cpk,csk)!=0)continue;
-                auto env=json::parse(plain,nullptr,false);
-                if(!env.is_object()||!env["body"].is_string()||!env["sig"].is_string())continue;
-                auto b=json::parse(env["body"].get<std::string>(),nullptr,false);
-                if(!b.is_object()||!b["from"].is_string()||!b["code"].is_string()||!b["time"].is_number_integer())continue;
-                if(b.value("net","")!=n||!allowed.count(b["from"].get<std::string>())||std::llabs(now-b["time"].get<int64_t>())>900)continue;
-                if(!verified("crane-offer\n"+env["body"].get<std::string>(),env["sig"],b["from"]))continue;
-                b["network"]=n;list.push_back(b);
-            }
-            sodium_memzero(csk,sizeof csk);
-            return list;
+        if(cmd=="network-take-files"){folks->take(arg(1,"Choose a friend"),arg(2,"Choose a message"));return json{{"started",true}};}
+        if(cmd=="network-stop-files"){folks->stop(arg(1,"Choose a friend"),arg(2,"Choose a message"));return json{{"stopped",true}};}
+        if(cmd=="network-live"){
+            folks->start();
+            for(auto until=Clock::now()+std::chrono::seconds(std::stoi(arg(1,"For how many seconds?")));Clock::now()<until&&!invites::quitting;)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            json online=json::object();for(auto& [n,v]:folks->glance()->nets)online[n]=v.online;
+            return json{{"online",online},{"here",folks->glance()->here}};
         }
         if(cmd=="network-packages"){
             auto n=net();
@@ -718,6 +643,13 @@ struct Networks final:module::Feature {
             }
             check(imported!=0,"Accept a signed history delivery for this network in Crane first");
             commit();extra["decision"]="Received network history verified and merged.";
+        }else if(cmd=="network-merge"){   // what the live connection brought. "same": the other side lacks nothing we have
+            auto other=load(fs::u8path(a.at(2)));
+            auto before=rep.save(),theirs=other.save();
+            n::Replica::sync(rep,other,now);
+            auto after=rep.save();
+            if(after!=before)commit();
+            return {{"changed",after!=before},{"same",after==theirs}};
         }else if(cmd=="network-sync"){
             auto other=load(fs::u8path(a.at(2)));
             n::Replica::sync(rep,other,now);commit();
@@ -805,14 +737,14 @@ struct Networks final:module::Feature {
         for(auto& [id,r]:rep.rules())if(!r.revoked&&r.to>now)rules.push_back(id);
         for(auto& b:rep.catalog())catalog.push_back({{"publisher",b.publisher},{"package",b.package},{"branches",b.branches}});
         return {{"network",net},{"members",members},{"announcements",rep.posts()},{"public_rules",rules},
-            {"catalog",catalog},{"current",rep.checkpointFresh(now)},{"suspended",rep.suspended()}};
+            {"catalog",catalog},{"current",rep.checkpointFresh(now)},{"aging",!rep.checkpointFresh(now+4*86400)},{"suspended",rep.suspended()}};
     }
 
     // The Networks window: a sidebar of the networks on this device, like a chat app's server list, and the chosen
     // network's page. Creating and joining are their own pages. Invites move along in the background.
     module::Runner runner;
     using Clock=std::chrono::steady_clock;
-    enum class Page{Network,Create,Join};
+    enum class Page{Network,Create,Join,Friends,Chat};
     struct Check{std::future<json> task;Clock::time_point next{};std::string error;};
     Page shown=Page::Join;
     std::string selected,wantTab,notice;
@@ -822,18 +754,19 @@ struct Networks final:module::Feature {
     std::future<json> listing;
     bool relist=true,chosen=false,reshow=false;
     int pageFrame=-10;                        // the last frame the tab was drawn
-    // People: your name and settings, who is online, file offers to and from members.
-    json mine=json{{"name",""},{"visible",json::object()},{"friends",json::array()}};
-    std::map<std::string,json> online;        // network -> members online now
-    std::future<json> meTask,onlineTask,inboxTask,beatTask;
-    Clock::time_point nextOnline{},nextInbox{},nextBeat{};
+    // People: your name and settings, and what the live connection knows right now (people.hpp).
+    json mine=json{{"name",""},{"visible",json::object()}};
+    std::shared_ptr<const social::People::Glance> now_=std::make_shared<social::People::Glance>();
+    std::map<std::string,int64_t> sawChanges;  // per network, the changes already on screen
+    std::set<std::string> fresh;               // networks with something new since they were last looked at
+    std::future<json> meTask;
     bool reme=true;
-    std::vector<json> offers;                 // files members want to send you, waiting for your answer
-    struct Send{std::mutex m;std::string to,status;std::atomic<bool> done{false};std::future<void> task;
-        void set(std::string s){std::lock_guard l(m);status=std::move(s);}
-        std::string get(){std::lock_guard l(m);return status;}};
-    std::vector<std::shared_ptr<Send>> sends;
-    std::shared_ptr<Send> receiving;
+    module::Runner talk;                       // friends and messages, so a long package command never holds them up
+    std::string friendOpen,talkNote;           // the open chat, and what went wrong last
+    json chatLog=json::array();int64_t chatSeen=-1;std::string chatFor;bool toBottom=false,focusText=false;
+    char friendCode[96]{},messageText[social::MaxText+1]{};
+    std::set<std::string> hushed;              // requests and chats whose small window was closed
+    std::vector<std::pair<std::string,std::future<std::vector<fs::path>>>> picks;   // file dialogs, by friend
     // Packages: the network's catalog, a review waiting for Install, and the owner's library for adding.
     json pkgs=json::array(),library=json::array(),pkgReview;
     std::string pkgFor,pkgCategory="All",reviewPublisher,reviewPackage;
@@ -846,6 +779,7 @@ struct Networks final:module::Feature {
     static std::string text(const json& j,const char* key){return j.contains(key)&&j[key].is_string()?j[key].get<std::string>():std::string();}
     void button(const char* label,Args args){if(ui::Button(label))runner.send(std::move(args));}
     void select(const std::string& id){
+        fresh.erase(id);
         selected=id;shown=Page::Network;current=nullptr;reshow=true;
         snprintf(net,sizeof net,"%s",id.c_str());
     }
@@ -921,9 +855,8 @@ struct Networks final:module::Feature {
                 open_[text(result,"invite")]=result;
                 if(cmd=="network-redeem"){joinCode[0]='\0';notice="";}
                 runner.status.clear();
-            }else if(cmd=="network-me"||cmd=="network-set-name"||cmd=="network-visibility"||cmd=="network-friend"){
+            }else if(cmd=="network-me"||cmd=="network-set-name"||cmd=="network-visibility"){
                 mine=result;runner.status.clear();
-                if(cmd=="network-visibility")nextOnline={};
             }else if(cmd=="network-packages"){
                 pkgs=result;runner.status.clear();
             }else if(cmd=="network-library"){
@@ -950,162 +883,85 @@ struct Networks final:module::Feature {
     template<class T> static bool ready(std::future<T>& f){return f.valid()&&f.wait_for(std::chrono::seconds(0))==std::future_status::ready;}
     std::string myName(){auto n=text(mine,"name");return n.empty()?"Crane user":n;}
     bool visibleIn(const std::string& net){return mine["visible"].is_object()&&mine["visible"].value(net,false);}
-    bool isFriend(const std::string& device){for(auto& f:mine["friends"])if(text(f,"device")==device)return true;return false;}
+    const json& friends(){static const json none=json::array();return now_->people.is_object()?now_->people["friends"]:none;}
+    const json* friendOf(const std::string& net,const std::string& device){
+        for(auto& f:friends())if(f.contains("devices")&&social::str(f["devices"],net.c_str())==device)return &f;
+        return nullptr;
+    }
+    const json* friendById(const std::string& id){for(auto& f:friends())if(text(f,"id")==id)return &f;return nullptr;}
+    static std::string friendName(const json& f){auto n=text(f,"name");return n.empty()?"Friend "+text(f,"id").substr(0,6):n;}
+    bool asked(const std::string& device){if(now_->people.is_object())for(auto& o:now_->people["out"])if(text(o,"to")==device)return true;return false;}
+    const json& onlineIn(const std::string& net){static const json none=json::array();auto it=now_->nets.find(net);return it==now_->nets.end()?none:it->second.online;}
     bool isOnline(const std::string& net,const std::string& device){
-        if(auto it=online.find(net);it!=online.end())for(auto& p:it->second)if(text(p,"device")==device)return true;
-        return false;
+        for(auto& p:onlineIn(net))if(text(p,"device")==device)return true;
+        auto* f=friendOf(net,device);return f&&now_->here.contains(text(*f,"id"));
     }
     std::string nameOfPerson(const std::string& net,const std::string& device){
-        if(auto it=online.find(net);it!=online.end())for(auto& p:it->second)if(text(p,"device")==device&&!text(p,"name").empty())return text(p,"name");
-        for(auto& f:mine["friends"])if(text(f,"device")==device&&!text(f,"name").empty())return text(f,"name");
+        for(auto& p:onlineIn(net))if(text(p,"device")==device&&!text(p,"name").empty())return text(p,"name");
+        if(auto* f=friendOf(net,device))return friendName(*f);
+        if(now_->people.is_object())for(auto& i:now_->people["in"])if(text(i,"device")==device)return text(i,"name");
         return "";
     }
-    // Background work for people: your settings, a heartbeat where you're visible, who's online, your inbox.
-    void people(Clock::time_point now){
+    void openChat(const std::string& id){
+        if(!friendById(id))return;
+        shown=Page::Chat;if(friendOpen!=id){friendOpen=id;messageText[0]='\0';talkNote.clear();}
+        chatFor.clear();toBottom=focusText=true;
+    }
+    // Everything the live connection brought, every frame.
+    void people(Clock::time_point){
+        folks->start();now_=folks->glance();
         if(reme&&!meTask.valid()){reme=false;meTask=std::async(std::launch::async,[this]{return run({"network-me"});});}
         if(ready(meTask))try{mine=meTask.get();snprintf(nameBuf,sizeof nameBuf,"%s",text(mine,"name").c_str());}catch(const std::exception&){}
-        std::vector<std::string> nets;for(auto& n:networks)nets.push_back(text(n,"network"));
-        if(!beatTask.valid()&&now>=nextBeat&&!nets.empty()){
-            nextBeat=now+std::chrono::seconds(45);
-            beatTask=std::async(std::launch::async,[this,nets]{
-                for(auto& n:nets)try{run({"network-announce",n});}catch(const std::exception&){}
-                return json();
-            });
+        for(auto& [net,v]:now_->nets){
+            auto& saw=sawChanges[net];
+            if(v.changes==saw)continue;
+            saw=v.changes;relist=true;
+            if(net==selected){reshow=true;pkgFor.clear();}
+            if(net!=selected||shown!=Page::Network||ui::GetFrameCount()-pageFrame>2)fresh.insert(net);
         }
-        if(ready(beatTask))try{beatTask.get();}catch(const std::exception&){}
-        // Who's online: the open network and your friends' networks, while the tab is showing.
-        bool showing=ui::GetFrameCount()-pageFrame<=2||open;
-        if(!onlineTask.valid()&&now>=nextOnline&&showing){
-            std::set<std::string> want;
-            if(!selected.empty())want.insert(selected);
-            for(auto& f:mine["friends"])if(std::find(nets.begin(),nets.end(),text(f,"network"))!=nets.end())want.insert(text(f,"network"));
-            if(!want.empty()){
-                nextOnline=now+std::chrono::seconds(10);
-                onlineTask=std::async(std::launch::async,[this,want]{
-                    json out=json::object();
-                    for(auto& n:want)try{out[n]=run({"network-online",n});}catch(const std::exception&){}
-                    return out;
-                });
+        json result;
+        if(talk.poll(result)){
+            auto& cmd=talk.sent.front();
+            talkNote=text(result,"trouble");
+            if(cmd=="network-friend-add"){
+                friendCode[0]='\0';
+                notice=result.value("friends",false)?"You're friends now.":"Request sent. They become a friend once they accept.";
+                if(!talkNote.empty())notice+=" "+talkNote;
+                talkNote.clear();
             }
+        }else if(!talk.busy()&&talk.status!="Ready"&&talk.status!="Working..."&&!talk.status.empty()){
+            if(shown==Page::Chat)talkNote=talk.status;else notice=talk.status;
+            if(!talk.sent.empty()&&talk.sent[0]=="network-message"&&!messageText[0])snprintf(messageText,sizeof messageText,"%s",talk.sent[2].c_str());   // not lost
+            talk.status.clear();
         }
-        if(ready(onlineTask))try{auto got=onlineTask.get();for(auto& [n,list]:got.items())online[n]=list;}catch(const std::exception&){}
-        // Your inbox: file offers from members, in every network, whether or not you're visible.
-        if(!inboxTask.valid()&&now>=nextInbox&&!nets.empty()){
-            nextInbox=now+std::chrono::seconds(8);
-            inboxTask=std::async(std::launch::async,[this,nets]{
-                json out=json::array();
-                for(auto& n:nets)try{for(auto& o:run({"network-inbox",n}))out.push_back(o);}catch(const std::exception&){}
-                return out;
-            });
+        for(size_t i=0;i<picks.size();){
+            auto& [who,f]=picks[i];
+            if(!ready(f)||talk.busy()){++i;continue;}
+            Args c{"network-send-files",who};
+            try{for(auto& p:f.get())c.push_back(utf8(p));}catch(const std::exception&){}
+            picks.erase(picks.begin()+ptrdiff_t(i));
+            if(c.size()>2)talk.send(c);
         }
-        if(ready(inboxTask))try{for(auto& o:inboxTask.get())offers.push_back(o);}catch(const std::exception&){}
+        if(!friendOpen.empty()&&!friendById(friendOpen)&&now_->people.is_object()){if(shown==Page::Chat)shown=Page::Friends;friendOpen.clear();}
         // The package list for the open network.
         if(!selected.empty()&&!runner.busy()&&pkgFor!=selected&&shown==Page::Network){pkgFor=selected;runner.send({"network-packages",selected});}
     }
-    // Sends files to one member: a private session, its code in their inbox, approval when they join, the offer.
-    void sendTo(const std::string& net,const std::string& device,const std::string& who,bool folder){
-        auto s=std::make_shared<Send>();s->to=who.empty()?"a member":who;s->set("Choosing...");
-        sends.push_back(s);
-        auto from=myName();
-        s->task=std::async(std::launch::async,[this,s,net,device,folder,from]{
-            std::string session;
-            try{
-                auto paths=module::pickPaths(folder,folder?"Choose a folder to send":"Choose files to send");
-                if(paths.empty()){s->set("");s->done=true;return;}
-                json list=json::array(),names=json::array();double bytes=0;
-                for(auto& p:paths){
-                    list.push_back(utf8(p));
-                    std::error_code e;auto n=fs::is_regular_file(p,e)?fs::file_size(p,e):0;bytes+=double(n);
-                    if(names.size()<20)names.push_back({{"name",utf8(p.filename())},{"bytes",n},{"folder",fs::is_directory(p,e)}});
-                }
-                s->set("Connecting...");
-                session=engineCall("group-host",{{"name",from},{"ice",crane::DefaultIce}}).at("session").get<std::string>();
-                auto row=[&]{
-                    for(auto& r:engineCall("group-list",json::object()).at("sessions"))if(r.value("session","")==session)return r;
-                    throw std::runtime_error("The connection closed");
-                };
-                std::string code;
-                for(int i=0;i<300&&code.empty();++i){
-                    check(!invites::quitting,"Crane is closing");
-                    auto r=row();
-                    if(!r.value("error","").empty())throw std::runtime_error(r.value("error",""));
-                    code=r.value("code","");
-                    if(code.empty())std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-                check(!code.empty(),"Could not start a connection");
-                json what{{"items",names},{"count",paths.size()},{"bytes",bytes}};
-                run({"network-dm-offer",net,device,code,what.dump()});
-                s->set("Waiting for "+s->to+" to accept...");
-                auto until=Clock::now()+std::chrono::minutes(15);
-                for(;;){
-                    check(!invites::quitting,"Crane is closing");
-                    check(Clock::now()<until,s->to+" didn't answer");
-                    auto r=row();
-                    auto phase=r.value("phase","");
-                    if(!r.value("error","").empty())throw std::runtime_error(r.value("error",""));
-                    if(phase=="approval")engineCall("group-approve",{{"session",session},{"confirm",true}});
-                    else if(phase=="online")break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                }
-                s->set("Sending...");
-                auto delivery=engineCall("group-offer",{{"paths",list},{"sessions",json::array({session})}}).at("delivery").get<std::string>();
-                for(;;){
-                    check(!invites::quitting,"Crane is closing");
-                    auto st=engineCall("group-status",{{"delivery",delivery}});
-                    auto& rec=st.at("recipients");
-                    if(!rec.empty()){
-                        auto state=rec[0].value("state","");
-                        double done=rec[0].value("done",0.0),total=rec[0].value("total",0.0);
-                        if(state=="declined"){s->set(s->to+" declined the files");break;}
-                        if(st.value("finished",false)){s->set(state=="completed"?"Sent to "+s->to:"Not sent ("+state+")");break;}
-                        if(total>0){char b[64];snprintf(b,sizeof b,"Sending... %.0f%%",100*done/total);s->set(b);}
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                }
-            }catch(const std::exception& e){s->set(e.what());}
-            if(!session.empty())try{engineCall("group-close",{{"session",session}});}catch(const std::exception&){}
-            s->done=true;
-        });
-    }
-    // Accepting an offer: join their private session, then take the files into the received cache.
-    void acceptOffer(const json& o){
-        auto s=std::make_shared<Send>();s->to=text(o,"name");s->set("Connecting...");
-        receiving=s;
-        auto code=text(o,"code"),from=myName();
-        s->task=std::async(std::launch::async,[this,s,code,from]{
-            try{
-                try{engineCall("join",{{"code",code},{"name",from},{"ice",crane::DefaultIce}});}
-                catch(const std::exception& e){
-                    if(std::string(e.what()).find("already open")!=std::string::npos)
-                        throw std::runtime_error("Close your current connection on the Home tab, then accept again.");
-                    throw;
-                }
-                auto until=Clock::now()+std::chrono::minutes(2);
-                for(;;){
-                    check(!invites::quitting,"Crane is closing");
-                    check(Clock::now()<until,"The files didn't arrive. Ask them to send again.");
-                    for(auto& j:engineCall("jobs",{{"state","offered"},{"limit",20}}).at("jobs"))
-                        if(j.value("direction","")=="in"){
-                            engineCall("accept",{{"job",j.at("id")},{"confirm",true}});
-                            s->set("Receiving from "+(s->to.empty()?std::string("a member"):s->to)+". The files appear under Received cache on the Home tab.");
-                            s->done=true;return;
-                        }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                }
-            }catch(const std::exception& e){s->set(e.what());}
-            s->done=true;
-        });
+    void pickFor(const std::string& who,bool folder){
+        for(auto& p:picks)if(p.first==who)return;
+        picks.emplace_back(who,std::async(std::launch::async,[folder]{return module::pickPaths(folder,folder?"Choose a folder to send":"Choose files to send");}));
     }
     // The right-click menu on a person, wherever they appear.
     void personMenu(const std::string& net,const std::string& device,const std::string& who,bool me){
         if(!ui::BeginPopupContextItem(("person"+net+device).c_str()))return;
         ui::TextDisabled("%s",who.empty()?("Member "+device.substr(0,8)).c_str():who.c_str());
         ui::Separator();
-        if(ui::MenuItem("Send files...",nullptr,false,!me))sendTo(net,device,who,false);
-        if(ui::MenuItem("Send a folder...",nullptr,false,!me))sendTo(net,device,who,true);
-        bool fr=isFriend(device);
-        if(ui::MenuItem(fr?"Remove friend":"Add friend",nullptr,false,!me&&!runner.busy()))
-            runner.send({"network-friend",net,device,who.empty()?"Member "+device.substr(0,8):who,fr?"remove":"add"});
+        if(auto* f=friendOf(net,device)){
+            auto id=text(*f,"id");
+            if(ui::MenuItem("Message"))openChat(id);
+            if(ui::MenuItem("Send files...",nullptr,false,module::canPick())){openChat(id);pickFor(id,false);}
+            if(ui::MenuItem("Send a folder...",nullptr,false,module::canPick())){openChat(id);pickFor(id,true);}
+        }else if(asked(device))ui::MenuItem("Friend request sent",nullptr,false,false);
+        else if(ui::MenuItem("Add friend",nullptr,false,!me&&!talk.busy()))talk.send({"network-friend-add",net,device,who});
         if(ui::MenuItem("Copy device ID"))ui::SetClipboardText(device.c_str());
         ui::EndPopup();
     }
@@ -1116,8 +972,9 @@ struct Networks final:module::Feature {
         auto label=who.empty()?(me?myName():"Member "+device.substr(0,8)):who;
         auto pos=ui::GetCursorScreenPos();
         ui::PushID((net+device).c_str());
-        if(ui::Selectable("##person",false,ImGuiSelectableFlags_AllowDoubleClick,{0,h})&&ui::IsMouseDoubleClicked(0)&&!me)sendTo(net,device,who,false);
-        if(ui::IsItemHovered()&&!me)ui::SetTooltip("Right-click to send files or add a friend");
+        if(ui::Selectable("##person",false,ImGuiSelectableFlags_AllowDoubleClick|ImGuiSelectableFlags_AllowOverlap,{0,h})&&ui::IsMouseDoubleClicked(0)&&!me)
+            if(auto* f=friendOf(net,device))openChat(text(*f,"id"));
+        if(ui::IsItemHovered()&&!me)ui::SetTooltip(friendOf(net,device)?"Double-click to message, right-click for more":"Right-click for more");
         personMenu(net,device,who,me);
         ui::PopID();
         auto* dl=ui::GetWindowDrawList();
@@ -1127,7 +984,7 @@ struct Networks final:module::Feature {
         if(me)label+=" (you)";
         dl->AddText({pos.x+h+.5f*em,pos.y+(h-em)/2},ui::GetColorU32(ImGuiCol_Text),label.c_str());
         float x=pos.x+h+.5f*em+ui::CalcTextSize(label.c_str()).x+.6f*em;
-        std::string extra=std::string(tag)+(isFriend(device)?(*tag?"  friend":"friend"):"");
+        std::string extra=std::string(tag)+(friendOf(net,device)?(*tag?"  friend":"friend"):asked(device)?(*tag?"  request sent":"request sent"):"");
         if(!extra.empty())dl->AddText({x,pos.y+(h-em)/2},ui::GetColorU32(ImGuiCol_TextDisabled),extra.c_str());
     }
 
@@ -1156,54 +1013,45 @@ struct Networks final:module::Feature {
             ui::End();
             break;
         }
-        // Files members want to send you, and your own sends: a small window in the corner.
-        bool sending=false;for(auto& x:sends)if(!x->get().empty())sending=true;
-        if(!offers.empty()||sending||(receiving&&!receiving->get().empty())){
-            auto* vp=ui::GetMainViewport();
-            float lift=ui::GetFrameCount()-pageFrame>2&&waitingAny()?6*ui::GetFontSize():0;
-            ui::SetNextWindowPos({vp->WorkPos.x+vp->WorkSize.x-12,vp->WorkPos.y+vp->WorkSize.y-12-lift},ImGuiCond_Always,{1,1});
-            ui::SetNextWindowSizeConstraints({ui::GetFontSize()*20,0},{ui::GetFontSize()*30,ui::GetFontSize()*30});
-            if(ui::Begin("Files",nullptr,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoSavedSettings)){
-                for(size_t i=0;i<offers.size();){
-                    auto o=offers[i];
-                    auto who=text(o,"name");if(who.empty())who="A member";
-                    auto files=o.value("files",json::object());
-                    int count=files.value("count",0);
-                    ui::PushID((int)i);
-                    ui::TextWrapped("%s (%s) wants to send you %d item%s, %s",who.c_str(),nameFor(text(o,"network")).c_str(),
-                        count,count==1?"":"s",sizeText(files.value("bytes",0.0)).c_str());
-                    for(auto& it:files.value("items",json::array()))ui::TextDisabled("  %s%s",text(it,"name").c_str(),it.value("folder",false)?"  (folder)":"");
-                    bool accept=ui::Button("Accept");ui::SameLine();bool decline=ui::Button("Decline");
-                    ui::PopID();ui::Separator();
-                    if(accept){acceptOffer(o);offers.erase(offers.begin()+i);continue;}
-                    if(decline){offers.erase(offers.begin()+i);continue;}
-                    ++i;
-                }
-                for(size_t i=0;i<sends.size();){
-                    auto st=sends[i]->get();
-                    if(st.empty()){
-                        if(sends[i]->done&&ready(sends[i]->task)){sends.erase(sends.begin()+i);continue;}
-                        ++i;continue;
-                    }
-                    ui::PushID(sends[i].get());
-                    ui::TextWrapped("To %s: %s",sends[i]->to.c_str(),st.c_str());
-                    bool gone=sends[i]->done&&ui::SmallButton("OK");
-                    ui::PopID();
-                    if(gone&&ready(sends[i]->task)){sends.erase(sends.begin()+i);continue;}
-                    ++i;
-                }
-                if(receiving&&!receiving->get().empty()){
-                    ui::TextWrapped("%s",receiving->get().c_str());
-                    if(receiving->done&&ready(receiving->task)&&ui::SmallButton("OK##recv"))receiving.reset();
-                }
-            }
-            ui::End();
-        }
+        corner();
         if(!open)return;   // a host without tabs: the floating window
         float em=ui::GetFontSize();
         ui::SetNextWindowSize({60*em,38*em},ImGuiCond_FirstUseEver);
         if(ui::Begin("Networks",&open,ImGuiWindowFlags_NoSavedSettings))body();
         ui::End();
+    }
+    // Friend requests and new messages while something else is on screen: a small window in the corner.
+    void corner(){
+        bool hidden=ui::GetFrameCount()-pageFrame>2&&!open;
+        if(!hidden||!now_->people.is_object())return;
+        const json* ask=nullptr;const json* wrote=nullptr;
+        for(auto& i:now_->people["in"])if(!ask&&!hushed.contains(text(i,"rid")))ask=&i;
+        for(auto& f:friends())if(!wrote&&social::num(f,"unread")&&!hushed.contains(text(f,"id")+std::to_string(social::num(f,"unread"))))wrote=&f;
+        if(!ask&&!wrote)return;
+        auto* vp=ui::GetMainViewport();float em=ui::GetFontSize();
+        ui::SetNextWindowPos({vp->WorkPos.x+vp->WorkSize.x-12,vp->WorkPos.y+vp->WorkSize.y-12-(waitingAny()?6*em:0)},ImGuiCond_Always,{1,1});
+        ui::SetNextWindowSizeConstraints({20*em,0},{30*em,20*em});
+        if(ui::Begin("Friends##corner",nullptr,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoFocusOnAppearing)){
+            if(ask){requestLine(*ask);ui::SameLine();if(ui::Button("Later"))hushed.insert(text(*ask,"rid"));}
+            else{
+                auto n=social::num(*wrote,"unread");
+                ui::TextWrapped("%lld new message%s from %s",(long long)n,n==1?"":"s",friendName(*wrote).c_str());
+                note("Open the Networks tab to read and answer.");
+                bool ok=ui::Button("OK");
+                if(ok)hushed.insert(text(*wrote,"id")+std::to_string(n));
+                if(ok||hushed.size()>500)openChat(text(*wrote,"id"));   // the chat is there when they get to the tab
+            }
+        }
+        ui::End();
+    }
+    void requestLine(const json& i){
+        auto who=text(i,"name");if(who.empty())who="Somebody";
+        auto net=text(i,"net");
+        ui::TextWrapped("%s wants to be your friend%s",who.c_str(),net.empty()?".":(" (from "+nameFor(net)+").").c_str());
+        ui::BeginDisabled(talk.busy());ui::PushID(text(i,"rid").c_str());
+        if(ui::Button("Accept"))talk.send({"network-friend-answer",text(i,"rid"),"yes"});
+        ui::SameLine();if(ui::Button("Decline"))talk.send({"network-friend-answer",text(i,"rid"),"no"});
+        ui::PopID();ui::EndDisabled();
     }
     void page()override{pageFrame=ui::GetFrameCount();body();}
     bool waitingAny(){for(auto& [k,r]:open_)if(text(r,"stage")=="approve")return true;return false;}
@@ -1258,7 +1106,7 @@ struct Networks final:module::Feature {
         for(auto& n:networks){
             auto id=text(n,"network"),name=text(n,"name");
             if(name.empty())name="Network "+id.substr(0,8);
-            if(sideItem(id.c_str(),id,name,shown==Page::Network&&selected==id,waitingOn(id)))select(id);
+            if(sideItem(id.c_str(),id,name,shown==Page::Network&&selected==id,waitingOn(id)||fresh.contains(id)))select(id);
             if(ui::IsItemHovered())ui::SetTooltip("%s\n%s",name.c_str(),n.value("owner",false)?"You own this network":"Member");
         }
         if(networks.empty())ui::TextDisabled("None yet");
@@ -1266,15 +1114,20 @@ struct Networks final:module::Feature {
         if(sideItem("+ Create a network","","",shown==Page::Create,false))shown=Page::Create;
         bool joining=false;for(auto& [k,r]:open_)if(text(r,"role")=="joiner")joining=true;
         if(sideItem("> Join with a code","","",shown==Page::Join,joining))shown=Page::Join;
-        if(!mine["friends"].empty()){
-            ui::Spacing();ui::Separator();ui::Spacing();
-            ui::TextDisabled("FRIENDS");ui::Spacing();
-            for(auto& f:mine["friends"]){
-                auto net=text(f,"network"),device=text(f,"device");
-                auto who=nameOfPerson(net,device);
-                personRow(net,device,who.empty()?text(f,"name"):who,"",false);
-            }
+        ui::Spacing();ui::Separator();ui::Spacing();
+        ui::TextDisabled("FRIENDS");ui::Spacing();
+        for(auto& f:friends()){
+            auto id=text(f,"id"),who=friendName(f);auto n=social::num(f,"unread");
+            if(sideItem(id.c_str(),id,who+(n?" ("+std::to_string(n)+")":""),shown==Page::Chat&&friendOpen==id,n>0))openChat(id);
+            bool on=now_->here.contains(id);
+            auto lo=ui::GetItemRectMin();float h=2.3f*em;
+            auto* dl=ui::GetWindowDrawList();
+            dl->AddCircleFilled({lo.x+h*.78f,lo.y+h*.82f},h*.15f,ui::GetColorU32(ImGuiCol_WindowBg));
+            dl->AddCircleFilled({lo.x+h*.78f,lo.y+h*.82f},h*.11f,on?IM_COL32(35,165,90,255):IM_COL32(128,132,142,255));
+            if(ui::IsItemHovered())ui::SetTooltip(on?"Online":"Offline. Messages reach them when they open Crane");
         }
+        bool asks=now_->people.is_object()&&!now_->people["in"].empty();
+        if(sideItem("+ Add a friend","","",shown==Page::Friends,asks))shown=Page::Friends;
         // You, at the bottom: the name members see.
         float em2=ui::GetFontSize();
         ui::SetCursorPosY(std::max(ui::GetCursorPosY(),ui::GetWindowHeight()-3.2f*em2));
@@ -1282,7 +1135,7 @@ struct Networks final:module::Feature {
         {
             auto pos=ui::GetCursorScreenPos();float h=2*em2;
             if(ui::Selectable("##you",false,0,{0,h}))ui::OpenPopup("Your name");
-            if(ui::IsItemHovered())ui::SetTooltip("The name members see when you're visible or send them files");
+            if(ui::IsItemHovered())ui::SetTooltip("The name friends and members see");
             badge({pos.x+h/2,pos.y+h/2},h*.42f,"you"+myName(),myName());
             ui::GetWindowDrawList()->AddText({pos.x+h+.5f*em2,pos.y+(h-em2)/2},ui::GetColorU32(text(mine,"name").empty()?ImGuiCol_TextDisabled:ImGuiCol_Text),
                 text(mine,"name").empty()?"Choose your name":text(mine,"name").c_str());
@@ -1307,9 +1160,148 @@ struct Networks final:module::Feature {
         }
         if(shown==Page::Create)createPage();
         else if(shown==Page::Join)joinPage();
+        else if(shown==Page::Friends)friendsPage();
+        else if(shown==Page::Chat)chatPage();
         else networkPage();
         if(!runner.status.empty()&&runner.status!="Ready"){ui::Spacing();line(runner.status);}
         ui::EndChild();
+    }
+    void friendsPage(){
+        float em=ui::GetFontSize();
+        if(now_->people.is_object()&&!now_->people["in"].empty()){
+            ui::SeparatorText("Friend requests");
+            for(auto& i:now_->people["in"]){requestLine(i);ui::Spacing();}
+        }
+        ui::SeparatorText("Add a friend");
+        note("Enter a friend's code, or right-click somebody in a network's Members list. You can message and send files once they accept. Friends see when your Crane is open.");
+        ui::Spacing();
+        ui::SetNextItemWidth(std::min(38*em,ui::GetContentRegionAvail().x-14*em));
+        bool enter=ui::InputTextWithHint("##friendcode","friend-...",friendCode,sizeof friendCode,ImGuiInputTextFlags_EnterReturnsTrue);
+        ui::SameLine();if(ui::Button("Paste##friend"))if(auto c=ui::GetClipboardText())snprintf(friendCode,sizeof friendCode,"%s",c);
+        ui::SameLine();ui::BeginDisabled(talk.busy()||!friendCode[0]);
+        if(ui::Button("Send request")||(enter&&friendCode[0]))talk.send({"network-friend-add",friendCode});
+        ui::EndDisabled();
+        ui::Spacing();
+        ui::SeparatorText("Your friend code");
+        if(now_->people.is_object()){
+            auto code=text(now_->people,"code");
+            ui::SetNextItemWidth(std::min(38*em,ui::GetContentRegionAvail().x-7*em));
+            ui::InputText("##mycode",code.data(),code.size()+1,ImGuiInputTextFlags_ReadOnly|ImGuiInputTextFlags_AutoSelectAll);
+            ui::SameLine();if(ui::Button("Copy##mycode"))ui::SetClipboardText(code.c_str());
+            note("Send it to anyone. It only lets them ask: you accept or decline.");
+            if(text(mine,"name").empty())note("Choose your name at the bottom left first, so they know who is asking.");
+            if(!now_->people["out"].empty()){
+                ui::Spacing();ui::SeparatorText("Waiting for an answer");
+                for(auto& o:now_->people["out"]){
+                    auto who=text(o,"name");
+                    ui::AlignTextToFramePadding();
+                    ui::TextUnformatted(!who.empty()?who.c_str():text(o,"net").empty()?social::People::codeOf(text(o,"to")).substr(0,24).c_str():("Member "+text(o,"to").substr(0,8)).c_str());
+                    ui::SameLine();ui::BeginDisabled(talk.busy());
+                    if(ui::SmallButton(("Cancel##"+text(o,"rid")).c_str()))talk.send({"network-friend-cancel",text(o,"rid")});
+                    ui::EndDisabled();
+                }
+            }
+        }
+        if(!now_->trouble.empty()){ui::Spacing();note(now_->trouble);}
+    }
+    void chatPage(){
+        float em=ui::GetFontSize();
+        auto* f=friendById(friendOpen);if(!f){shown=Page::Friends;return;}
+        auto id=friendOpen,who=friendName(*f);bool on=now_->here.contains(id);
+        {
+            auto pos=ui::GetCursorScreenPos();
+            badge({pos.x+1.2f*em,pos.y+1.2f*em},1.1f*em,id,who);
+            ui::Dummy({2.6f*em,2.4f*em});ui::SameLine();
+            ui::BeginGroup();ui::TextUnformatted(who.c_str());ui::TextDisabled("%s",on?"Online":"Offline");ui::EndGroup();
+            ui::SameLine(ui::GetContentRegionMax().x-8*em);
+            if(ui::Button("Remove friend"))ui::OpenPopup("Remove friend?");
+            if(ui::BeginPopupModal("Remove friend?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                ui::Text("You and %s won't be able to message each other any more.",who.c_str());
+                ui::BeginDisabled(talk.busy());
+                if(ui::Button("Remove",{8*em,0})){talk.send({"network-friend-remove",id});ui::CloseCurrentPopup();}
+                ui::EndDisabled();ui::SameLine();if(ui::Button("Cancel",{8*em,0}))ui::CloseCurrentPopup();
+                ui::EndPopup();
+            }
+        }
+        if(auto seen=folks->chats.load();chatFor!=id||seen!=chatSeen){
+            auto before=chatLog.size();
+            chatSeen=seen;chatLog=folks->chat(id);
+            if(chatFor!=id||chatLog.size()!=before)toBottom=true;
+            chatFor=id;
+        }
+        if(social::num(*f,"unread")&&!marking.valid())marking=std::async(std::launch::async,[this,id]{folks->markRead(id);return json();});
+        if(ready(marking))try{marking.get();}catch(const std::exception&){}
+        float foot=ui::GetFrameHeightWithSpacing()*2+3*em+(talkNote.empty()?0:ui::GetTextLineHeightWithSpacing()*1.5f);
+        ui::BeginChild("log",{0,-foot},ImGuiChildFlags_Borders);
+        if(chatLog.empty())ui::TextDisabled("No messages yet. Say hello.");
+        for(auto& m:chatLog)bubble(id,who,m);
+        if(toBottom){ui::SetScrollHereY(1);toBottom=false;}
+        ui::EndChild();
+        if(!talkNote.empty())note(talkNote);
+        if(focusText){ui::SetKeyboardFocusHere();focusText=false;}
+        bool enter=ui::InputTextMultiline("##message",messageText,sizeof messageText,{-1,3*em},ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_CtrlEnterForNewLine|ImGuiInputTextFlags_WordWrap);
+        ui::BeginDisabled(talk.busy());
+        if((ui::Button("Send",{6*em,0})||enter)&&messageText[0]&&!talk.busy()){
+            talk.send({"network-message",id,messageText});messageText[0]='\0';focusText=toBottom=true;talkNote.clear();
+        }
+        ui::EndDisabled();
+        ui::SameLine();ui::BeginDisabled(!module::canPick()||!picks.empty()||talk.busy());
+        if(ui::Button("Send files..."))pickFor(id,false);
+        ui::SameLine();if(ui::Button("Send a folder..."))pickFor(id,true);
+        ui::EndDisabled();
+        ui::SameLine();ui::TextDisabled("%s",talk.busy()&&talk.sent[0]=="network-send-files"?"Preparing the files...":"Enter sends, Ctrl+Enter starts a new line");
+    }
+    std::future<json> marking;
+    void bubble(const std::string& id,const std::string& who,const json& m){
+        float em=ui::GetFontSize();
+        bool me=m.value("me",false);auto mid=text(m,"id");
+        ui::PushID(mid.c_str());
+        ui::TextColored(me?ui::GetStyleColorVec4(ImGuiCol_Text):ImVec4(ImColor::HSV(.58f,.45f,.95f)),"%s",me?"You":who.c_str());
+        ui::SameLine();
+        const char* state=!me?"":m.value("failed",false)?"  not sent":m.value("got",false)?"  delivered":m.value("sent",false)?"  sent":"  waiting to send";
+        ui::TextDisabled("%s%s",crane::localDate(std::time_t(social::num(m,"time"))).c_str(),state);
+        if(m.contains("text")){
+            ui::TextWrapped("%s",text(m,"text").c_str());
+            if(ui::BeginPopupContextItem("text")){if(ui::MenuItem("Copy"))ui::SetClipboardText(text(m,"text").c_str());ui::EndPopup();}
+        }
+        if(m.contains("files")&&m["files"].is_object()){
+            auto& x=m["files"];auto st=text(x,"state");
+            ui::PushStyleColor(ImGuiCol_ChildBg,ui::GetStyleColorVec4(ImGuiCol_FrameBg));
+            ui::BeginChild("files",{std::min(32*em,ui::GetContentRegionAvail().x),0},ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysUseWindowPadding);
+            auto n=social::num(x,"count");
+            ui::Text("%lld file%s, %s",(long long)n,n==1?"":"s",sizeText(double(social::num(x,"bytes"))).c_str());
+            int listed=0;
+            for(auto& i:x["items"]){if(++listed>6)break;ui::TextDisabled("%s%s",text(i,"name").c_str(),i.value("folder",false)?"  (folder)":"");}
+            if(auto rest=social::num(x,"top")-6;rest>0)ui::TextDisabled("and %lld more",(long long)rest);
+            ui::BeginDisabled(talk.busy());
+            if(me){
+                if(st.empty()){
+                    note(now_->serving.contains(mid)?"They're downloading now. Keep Crane open.":"Waiting for them to download. Keep Crane open and the files where they are.");
+                    if(ui::SmallButton("Stop offering"))talk.send({"network-stop-files",id,mid});
+                }else ui::TextDisabled("%s",st=="taken"?"They have it.":st=="declined"?"They declined.":"No longer offered.");
+            }else if(st.empty()){
+                if(ui::Button("Download"))talk.send({"network-take-files",id,mid});
+                ui::SameLine();if(ui::Button("Decline"))talk.send({"network-stop-files",id,mid});
+            }else if(st=="get"){
+                auto t=now_->transfers.find(mid);
+                if(t!=now_->transfers.end()&&t->second.total){
+                    auto& v=t->second;
+                    ui::ProgressBar(float(double(v.done)/double(v.total)),{-1,0});
+                    ui::TextDisabled("%s of %s    %s/s",sizeText(double(v.done)).c_str(),sizeText(double(v.total)).c_str(),sizeText(v.speed).c_str());
+                }
+                if(auto why=t==now_->transfers.end()?std::string("Waiting for its turn..."):t->second.note;!why.empty())note(why);
+                if(ui::SmallButton("Cancel"))talk.send({"network-stop-files",id,mid});
+            }else if(st=="done"){
+                note("Downloaded. It's also in the received cache on the Home tab.");
+                if(ui::SmallButton("Open folder")){
+                    auto& io=ui::GetPlatformIO();
+                    if(!io.Platform_OpenInShellFn||!io.Platform_OpenInShellFn(ui::GetCurrentContext(),text(x,"folder").c_str()))talkNote="Could not open the folder. It may have been moved or deleted.";
+                }
+            }else note(st=="withdrawn"?"They stopped offering this.":st=="changed"?"These files were changed or removed after they were sent. Ask for them again.":"You turned this down.");
+            ui::EndDisabled();
+            ui::EndChild();ui::PopStyleColor();
+        }
+        ui::Spacing();ui::PopID();
     }
     void createPage(){
         float em=ui::GetFontSize();
@@ -1386,7 +1378,7 @@ struct Networks final:module::Feature {
             ui::EndDisabled();
             ui::TextDisabled(vis?"Members see you're online":"Nobody sees you're online");
             ui::EndGroup();
-            if(ui::IsItemHovered())ui::SetTooltip("Off by default. You still see who's online and can receive files either way.");
+            if(ui::IsItemHovered())ui::SetTooltip("Off by default. You still see who's online either way, and friends always see when your Crane is open.");
         }
         for(auto& [id,r]:open_){
             if(text(r,"network")!=selected||text(r,"stage")!="approve")continue;
@@ -1398,7 +1390,7 @@ struct Networks final:module::Feature {
         }
         if(current.is_object()){
             if(current.value("suspended",false))line("Two different histories of this network were found. Protected access is paused.");
-            if(current.contains("current")&&!current.value("current",true))line("This copy is out of date. Ask the owner to send updates.");
+            if(current.contains("current")&&!current.value("current",true))line("This copy hasn't been confirmed by the owner for a while. It updates by itself once their Crane has been open.");
         }
         if(!ui::BeginTabBar("network"))return;
         auto tab=[&](const char* label){
@@ -1417,7 +1409,7 @@ struct Networks final:module::Feature {
             else if(ui::BeginTabBar("channels",ImGuiTabBarFlags_FittingPolicyScroll)){
                 for(auto& c:channels){
                     if(!ui::BeginTabItem(("# "+c+"##ch").c_str()))continue;
-                    ui::BeginChild("posts",{0,-7*em},ImGuiChildFlags_Borders);
+                    ui::BeginChild("posts",{0,-1.6f*em},ImGuiChildFlags_Borders);
                     for(size_t i=posts.size();i-->0;){
                         auto& a=posts[i];
                         auto ch=text(a,"channel");if(ch.empty())ch="announcements";
@@ -1432,19 +1424,16 @@ struct Networks final:module::Feature {
                 }
                 ui::EndTabBar();
             }
-            ui::SeparatorText("Keep in sync");
-            note("When you're connected to someone in Crane, send them this network's latest changes.");
-            ui::BeginDisabled(runner.busy());
-            button("Send updates",{"network-send",selected});ui::SameLine();
-            button("Get received updates",{"network-receive",selected});
-            ui::EndDisabled();
+            auto v=now_->nets.find(selected);
+            if(v!=now_->nets.end()&&v->second.connected)ui::TextDisabled("Up to date. Changes arrive by themselves.");
+            else ui::TextDisabled("%s",v!=now_->nets.end()&&!v->second.trouble.empty()?v->second.trouble.c_str():"Connecting...");
             ui::EndTabItem();
         }
         if(tab("Members")){
             ui::Spacing();
             ui::SetNextItemWidth(std::min(22*em,ui::GetContentRegionAvail().x));
             ui::InputTextWithHint("##search","Search members",search,sizeof search);
-            ui::SameLine();ui::TextDisabled("%d online",(int)online[selected].size());
+            ui::SameLine();ui::TextDisabled("%d online",(int)onlineIn(selected).size());
             std::string q=search;std::transform(q.begin(),q.end(),q.begin(),[](unsigned char c){return (char)tolower(c);});
             auto match=[&](std::string who,const std::string& device){
                 if(q.empty())return true;
@@ -1470,6 +1459,17 @@ struct Networks final:module::Feature {
                 if(!match(label,p.device))continue;
                 ++count;
                 personRow(selected,p.device,p.who,p.tag.c_str(),p.me);
+                if(!p.me&&!asked(p.device)){
+                    ui::SameLine(ui::GetContentRegionMax().x-(owner?13:7)*em);
+                    ui::PushID(("friend"+p.device).c_str());
+                    if(auto* f=friendOf(selected,p.device)){if(ui::SmallButton("Message"))openChat(text(*f,"id"));}
+                    else{
+                        ui::BeginDisabled(talk.busy());
+                        if(ui::SmallButton("Add friend"))talk.send({"network-friend-add",selected,p.device,p.who});
+                        ui::EndDisabled();
+                    }
+                    ui::PopID();
+                }
                 if(owner&&!p.me&&p.id.is_string()){
                     ui::SameLine(ui::GetContentRegionMax().x-5*em);
                     ui::PushID(p.device.c_str());ui::BeginDisabled(runner.busy());
@@ -1636,6 +1636,10 @@ struct Networks final:module::Feature {
         if(tab("Advanced")){
             ui::Spacing();
             note("Files, for when there is no internet connection between you. Everything here also happens by itself above.");
+            ui::BeginDisabled(runner.busy());
+            button("Send history to the person you're connected to",{"network-send",selected});ui::SameLine();
+            button("Get received history",{"network-receive",selected});
+            ui::EndDisabled();
             ui::TextDisabled("Fingerprint");ui::SameLine();ui::TextUnformatted(selected.c_str());
             module::field("Network file",archive,sizeof archive);
             ui::BeginDisabled(runner.busy());

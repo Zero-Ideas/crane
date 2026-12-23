@@ -18,7 +18,13 @@ namespace {
 #ifndef CRANE_RENDEZVOUS_DEFAULT
 #define CRANE_RENDEZVOUS_DEFAULT ""
 #endif
-struct Reply { long status=0; std::string body; std::string error; };
+struct Reply { long status=0; std::string body; std::string error; int64_t version=0; };
+size_t headers(char* p,size_t s,size_t n,void* out){
+    std::string line(p,s*n);
+    for(auto& c:line)c=(char)tolower((unsigned char)c);
+    if(line.starts_with("x-version:"))static_cast<Reply*>(out)->version=std::atoll(line.c_str()+10);
+    return s*n;
+}
 size_t collect(char* p,size_t s,size_t n,void* out){
     auto* r=static_cast<std::string*>(out);
     if(r->size()+s*n>4*1024*1024)return 0;   // more than any message or room listing: refuse
@@ -43,6 +49,8 @@ Reply request(const std::string& method,const std::string& url,const std::string
     curl_easy_setopt(c.get(),CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(c.get(),CURLOPT_WRITEFUNCTION,collect);
     curl_easy_setopt(c.get(),CURLOPT_WRITEDATA,&r.body);
+    curl_easy_setopt(c.get(),CURLOPT_HEADERFUNCTION,headers);
+    curl_easy_setopt(c.get(),CURLOPT_HEADERDATA,&r);
     curl_easy_setopt(c.get(),CURLOPT_NOPROGRESS,0L);
     curl_easy_setopt(c.get(),CURLOPT_XFERINFOFUNCTION,stopIfCancelled);
     curl_easy_setopt(c.get(),CURLOPT_XFERINFODATA,&cancel);
@@ -158,9 +166,13 @@ void roomDelete(const std::string& base,const std::string& room,const std::strin
     std::atomic<bool> never{false};
     request("DELETE",base+"/v1/room/"+room+"/"+key,nullptr,10,never);
 }
-std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message){
+WebReply web(const std::string& method,const std::string& url,const std::string* body,long timeout,std::atomic<bool>& cancel){
+    auto r=request(method,url,body,timeout,cancel);
+    return {r.status,std::move(r.body),r.version};
+}
+std::pair<long,std::string> knock(const std::string& base,const std::string& door,const std::string& message,std::atomic<bool>* cancel){
     std::atomic<bool> never{false};
-    auto r=request("POST",base+"/v1/door/"+door,&message,35,never);
+    auto r=request("POST",base+"/v1/door/"+door,&message,35,cancel?*cancel:never);
     return {r.status,std::move(r.body)};
 }
 
@@ -169,7 +181,7 @@ struct Doorway::State {
     bool open=false,closed=false;
     std::deque<std::string> in,out;
     std::atomic<bool> cancel{false};
-    void run(const std::string& url){
+    void run(const std::string& url,bool text){
         static const auto init=curl_global_init(CURL_GLOBAL_DEFAULT);(void)init;
         std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> c(curl_easy_init(),curl_easy_cleanup);
         if(!c)return;
@@ -198,22 +210,24 @@ struct Doorway::State {
                 if(rc==CURLE_AGAIN)break;
                 if(rc!=CURLE_OK||!f||(f->flags&CURLWS_CLOSE))return;
                 heard=Clock::now();
-                if(!(f->flags&(CURLWS_BINARY|CURLWS_CONT)))continue;
-                if(message.size()+n>65536)return;
+                if(!(f->flags&(CURLWS_BINARY|CURLWS_TEXT|CURLWS_CONT)))continue;
+                if(message.size()+n>(1u<<20))return;
                 message.append(buf,n);
                 if(f->bytesleft||(f->flags&CURLWS_CONT))continue;
-                std::lock_guard l(m);
-                if(in.size()<64)in.push_back(std::move(message));
+                bool full=false;
+                {std::lock_guard l(m);if(message!="pong")in.push_back(std::move(message));full=in.size()>=64;}
                 message.clear();
+                if(full)break;                       // let them be read first
             }
             std::string next;
             {std::lock_guard l(m);if(!out.empty()){next=std::move(out.front());out.pop_front();}}
             auto now=Clock::now();
             bool ping=next.empty()&&now-pinged>std::chrono::seconds(30);   // also keeps routers from forgetting the connection
             if(ping)pinged=now;
+            if(ping&&text){next="ping";ping=false;}   // the meeting point answers this one without waking up
             for(size_t at=0;ping||at<next.size();ping=false){
                 size_t n=0;
-                auto rc=curl_ws_send(c.get(),next.data()+at,next.size()-at,&n,0,ping?CURLWS_PING:CURLWS_BINARY);
+                auto rc=curl_ws_send(c.get(),next.data()+at,next.size()-at,&n,0,ping?CURLWS_PING:text?CURLWS_TEXT:CURLWS_BINARY);
                 at+=n;
                 if(rc==CURLE_AGAIN&&!cancel&&Clock::now()-now<std::chrono::seconds(10)){std::this_thread::sleep_for(std::chrono::milliseconds(5));continue;}
                 if(rc!=CURLE_OK)return;
@@ -226,9 +240,9 @@ struct Doorway::State {
         size_t n=0;curl_ws_send(c.get(),"",0,&n,0,CURLWS_CLOSE);     // so the next person is told at once
     }
 };
-Doorway::Doorway(std::string base,std::string door):state(std::make_shared<State>()){
-    thread=std::thread([s=state,url="ws"+base.substr(4)+"/v1/door/"+door]{   // http becomes ws, https wss
-        s->run(url);
+Doorway::Doorway(std::string base,std::string path,bool text):state(std::make_shared<State>()){
+    thread=std::thread([s=state,url="ws"+base.substr(4)+path,text]{   // http becomes ws, https wss
+        s->run(url,text);
         std::lock_guard l(s->m);s->open=false;s->closed=true;
     });
 }

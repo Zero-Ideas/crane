@@ -8,10 +8,13 @@
 #include "store.hpp"
 #include "json.hpp"
 #include <sodium.h>
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 namespace console {
 using json=nlohmann::json;
@@ -22,18 +25,31 @@ using Args=std::vector<std::string>;
 static void check(bool ok,const std::string& why){if(!ok)throw std::runtime_error(why);}
 static std::string utf8(const fs::path& p){auto u=p.u8string();return {(const char*)u.data(),u.size()};}
 static std::string read(const fs::path& p,size_t limit=512000){
-    std::ifstream in(p,std::ios::binary);
+    std::ifstream in(p,std::ios::binary);std::error_code e;
+    // Being replaced at this very moment (see save)?
+    for(int tries=0;!in&&tries<25&&fs::is_regular_file(p,e);++tries){
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));in.clear();in.open(p,std::ios::binary);
+    }
     check(bool(in),"Cannot open "+p.string());
-    std::string out(limit+1,'\0');
+    auto size=fs::file_size(p,e);
+    std::string out(size_t(std::min<uintmax_t>(e?limit:size,limit))+1,'\0');
     in.read(out.data(),out.size());
-    check(!in.bad()&&size_t(in.gcount())<=limit,"File unreadable or too large");
+    check(!in.bad()&&size_t(in.gcount())<out.size(),"File unreadable or too large");
     out.resize(in.gcount());return out;
 }
 static void save(const fs::path& p,const json& j){
     fs::create_directories(p.parent_path());
     auto tmp=p;tmp+="."+std::to_string(randombytes_random())+".tmp";
     release::createPrivate(tmp,j.dump(2));
-    fs::rename(tmp,p);
+    // Windows refuses to replace a file while something reads it. That passes in moments.
+    std::error_code e;
+    for(int tries=0;;++tries){
+        fs::rename(tmp,p,e);if(!e)return;
+        if(tries>=100)break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::error_code gone;fs::remove(tmp,gone);
+    throw fs::filesystem_error("Cannot save",p,e);
 }
 static bool token(const std::string& s){
     return !s.empty()&&s.size()<=96&&s.front()!='.'&&s.find("..")==s.npos&&

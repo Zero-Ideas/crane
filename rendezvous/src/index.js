@@ -30,6 +30,19 @@
 //                                         sealed answer; 404 when nobody waits there, 504 when no answer came
 //
 // Over the WebSocket each message is 16 hex characters naming the knock, then the sealed bytes, in both directions.
+//
+// Hubs push what happens as it happens. A network has one (its name is a hash only members can work out), and every
+// person has an inbox, named by their public key, that anyone can write to and only the holder of that key can read.
+// Everything in them is sealed by Crane. They hold short messages for 30 days for whoever is away.
+//
+//   GET    /v1/hub/<hub>?after=N        (WebSocket)  every message after N, then new ones, who is here, board changes
+//   GET    /v1/inbox/<key>?time=T&sig=S (WebSocket)  the same for an inbox. S signs "crane-inbox\n<key>\n<T>"
+//   POST   /v1/hub/<hub>, /v1/inbox/<key>            add a message of at most 16 KiB. ?keep=0: only for who is here now
+//   PUT    /v1/hub/<hub>/board?over=V                replace the board (at most 1 MiB) if it is still version V, else 409
+//   GET    /v1/hub/<hub>/board                       the board, its version in the header x-version
+//
+// The WebSocket carries JSON text. To Crane: {t:"m",n,d} a message, {t:"here",list} who is here, {t:"board",v}. From Crane:
+// {here:<sealed name>} or {here:null}, {done:N} deletes an inbox's messages up to N, and "ping", answered with "pong".
 
 const SLOTS = new Set(["offer", "answer"]);
 const MAX_BYTES = 16 * 1024;
@@ -41,6 +54,14 @@ const ROOM_TTL_MAX_S = 24 * 60 * 60;
 const KNOCK_BYTES = 4 * 1024;
 const KNOCK_WAIT_MS = 20 * 1000;
 const KNOCKS_AT_ONCE = 32;
+const HUB_BYTES = 16 * 1024;
+const HUB_ENTRIES = 500;
+const HUB_SOCKETS = 300;
+const HUB_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const BOARD_BYTES = 1024 * 1024;
+const BOARD_KEEP_MS = 180 * 24 * 60 * 60 * 1000;
+const HERE_BYTES = 1500;
+const SILENT_MS = 100 * 1000;
 
 export default {
   async fetch(request, env) {
@@ -60,6 +81,15 @@ export default {
       const waiting = request.method === "GET" && (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
       if (!waiting && request.method !== "POST") return text(405, "Method not allowed");
       return env.DOOR.get(env.DOOR.idFromName(parts[2])).fetch(request);
+    }
+    if (parts[0] === "v1" && (parts[1] === "hub" || parts[1] === "inbox")) {
+      if (!/^[0-9a-f]{64}$/.test(parts[2] || "")) return text(404, "Not found");
+      const board = parts.length === 4 && parts[1] === "hub" && parts[3] === "board";
+      if (parts.length !== 3 && !board) return text(404, "Not found");
+      const waiting = request.method === "GET" && (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
+      if (board ? !["GET", "PUT"].includes(request.method) : !waiting && request.method !== "POST") return text(405, "Method not allowed");
+      if (parts[1] === "inbox" && waiting && !(await owns(parts[2], url.searchParams))) return text(403, "That inbox is not yours");
+      return env.HUB.get(env.HUB.idFromName(parts[1] + ":" + parts[2])).fetch(request);
     }
     if (parts[0] !== "v1" || !/^[0-9a-f]{64}$/.test(parts[1] || "")) return text(404, "Not found");
     if (parts.length === 3 && !SLOTS.has(parts[2])) return text(404, "Unknown slot");
@@ -224,6 +254,150 @@ export class Door {
 
   webSocketError(socket) {
     close(socket, 1011, "");
+  }
+}
+
+async function owns(key, params) {
+  const time = params.get("time") || "", sig = params.get("sig") || "";
+  if (!/^[0-9]{1,12}$/.test(time) || !/^[0-9a-f]{128}$/.test(sig) || Math.abs(Date.now() / 1000 - Number(time)) > 600) return false;
+  const bytes = (hex) => new Uint8Array(hex.match(/../g).map((b) => parseInt(b, 16)));
+  try {
+    const pub = await crypto.subtle.importKey("raw", bytes(key), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify("Ed25519", pub, bytes(sig), new TextEncoder().encode(`crane-inbox\n${key}\n${time}`));
+  } catch {
+    return false;
+  }
+}
+
+export class Hub {
+  constructor(state) {
+    this.state = state;
+    // Answered without waking this object, and it tells which connections are still alive.
+    state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+    const store = this.state.storage;
+    if (parts.length === 4) {
+      const version = (await store.get("version")) || 0;
+      if (request.method === "GET") {
+        const board = await store.get("board");
+        if (board === undefined) return new Response("Empty", { status: 404, headers: { "x-version": String(version) } });
+        return new Response(board, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store", "x-version": String(version) } });
+      }
+      if (Number(request.headers.get("content-length") || "0") > 4 * BOARD_BYTES) return text(413, "Board too large");
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (body.length === 0 || body.length > BOARD_BYTES) return text(413, "Board too large or empty");
+      const now = (await store.get("version")) || 0; // read again: others may have written while the body arrived
+      if (String(now) !== (url.searchParams.get("over") || "0")) return text(409, "Changed meanwhile");
+      await store.put({ board: body, version: now + 1, boardUntil: Date.now() + BOARD_KEEP_MS });
+      await this.plan(Date.now() + BOARD_KEEP_MS);
+      this.tell({ t: "board", v: now + 1 });
+      return text(201, String(now + 1));
+    }
+    if (request.method === "POST") {
+      if (Number(request.headers.get("content-length") || "0") > HUB_BYTES) return text(413, "Message too large");
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (body.length === 0 || body.length > HUB_BYTES) return text(413, "Message too large or empty");
+      const data = base64(body);
+      if (url.searchParams.get("keep") === "0") {
+        this.tell({ t: "m", n: 0, d: data });
+        return text(201, "0");
+      }
+      const held = await store.list({ prefix: "m:", limit: HUB_ENTRIES });
+      if (held.size >= HUB_ENTRIES) {
+        // An inbox is full until its owner reads it. A network's hub lets the oldest go.
+        if (parts[1] === "inbox") return text(507, "This inbox is full");
+        await store.delete(held.keys().next().value);
+      }
+      const n = ((await store.get("last")) || 0) + 1, until = Date.now() + HUB_KEEP_MS;
+      await store.put({ last: n, ["m:" + String(n).padStart(12, "0")]: { d: data, until } });
+      await this.plan(until);
+      this.tell({ t: "m", n, d: data });
+      return text(201, String(n));
+    }
+    if (this.state.getWebSockets().length >= HUB_SOCKETS) return text(503, "Too many connections");
+    const [theirs, ours] = Object.values(new WebSocketPair());
+    const inbox = parts[1] === "inbox";
+    if (inbox) for (const old of this.state.getWebSockets()) close(old, 4000, "Replaced");
+    this.state.acceptWebSocket(ours);
+    ours.serializeAttachment({ inbox, here: null, since: Date.now() });
+    const after = Number(url.searchParams.get("after") || "0") || 0;
+    const held = await store.list({ prefix: "m:", start: "m:" + String(after + 1).padStart(12, "0") });
+    for (const [key, v] of held) if (v.until > Date.now()) ours.send(JSON.stringify({ t: "m", n: Number(key.slice(2)), d: v.d }));
+    ours.send(JSON.stringify({ t: "board", v: (await store.get("version")) || 0 }));
+    if (!inbox) ours.send(this.present());
+    return new Response(null, { status: 101, webSocket: theirs });
+  }
+
+  tell(message) {
+    const line = typeof message === "string" ? message : JSON.stringify(message);
+    for (const s of this.state.getWebSockets()) try { s.send(line); } catch { /* it is closing */ }
+  }
+
+  present(leaving) {
+    const list = [];
+    for (const s of this.state.getWebSockets()) {
+      const a = s.deserializeAttachment();
+      if (s === leaving || s.readyState !== WebSocket.OPEN || !a || !a.here) continue;
+      const heard = this.state.getWebSocketAutoResponseTimestamp(s);
+      if (Date.now() - Math.max(a.since, heard ? heard.getTime() : 0) < SILENT_MS) list.push(a.here);
+    }
+    return JSON.stringify({ t: "here", list });
+  }
+
+  async webSocketMessage(socket, message) {
+    if (typeof message !== "string" || message.length > HERE_BYTES + 100) return;
+    let m;
+    try { m = JSON.parse(message); } catch { return; }
+    const a = socket.deserializeAttachment();
+    if (!m || !a) return;
+    if (a.inbox) {
+      if (!Number.isInteger(m.done) || m.done < 1) return;
+      const read = await this.state.storage.list({ prefix: "m:", end: "m:" + String(m.done + 1).padStart(12, "0"), limit: 128 });
+      if (read.size) await this.state.storage.delete([...read.keys()]);
+      return;
+    }
+    if (m.here !== null && (typeof m.here !== "string" || m.here.length > HERE_BYTES)) return;
+    socket.serializeAttachment({ ...a, here: m.here, since: Date.now() });
+    this.tell(this.present());
+  }
+
+  webSocketClose(socket) {
+    this.left(socket, 1000);
+  }
+
+  webSocketError(socket) {
+    this.left(socket, 1011);
+  }
+
+  left(socket, code) {
+    const a = socket.deserializeAttachment();
+    close(socket, code, "");
+    if (a && a.here) this.tell(this.present(socket));
+  }
+
+  async plan(when) {
+    const alarm = await this.state.storage.getAlarm();
+    if (alarm === null || alarm > when) await this.state.storage.setAlarm(when);
+  }
+
+  async alarm() {
+    const store = this.state.storage, now = Date.now();
+    let next = (await store.get("boardUntil")) || 0;
+    if (next && next <= now) {
+      await store.delete(["board", "boardUntil"]); // the version stays, so nobody mistakes an old one for the newest
+      next = 0;
+    }
+    const dead = [];
+    for (const [key, v] of await store.list({ prefix: "m:" })) {
+      if (v.until <= now) dead.push(key);
+      else if (!next || v.until < next) next = v.until;
+    }
+    for (let i = 0; i < dead.length; i += 128) await store.delete(dead.slice(i, i + 128));
+    if (next) await store.setAlarm(next);
   }
 }
 

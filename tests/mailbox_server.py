@@ -2,7 +2,7 @@
 
 PUT /v1/<box>/<slot> stores once (409 after), GET ?wait=N waits up to N seconds (404 when absent),
 DELETE /v1/<box> closes the mailbox: later requests get 410. <box> is 64 hex characters, <slot> is offer or answer, 16 KiB at most.
-Rooms (/v1/room/) and doors (/v1/door/, a WebSocket to wait on and POST to knock) follow the Worker too.
+Hubs and inboxes (/v1/hub/, /v1/inbox/), rooms (/v1/room/) and doors (/v1/door/, a WebSocket to wait on and POST to knock) follow the Worker too.
 """
 import base64
 import hashlib
@@ -10,14 +10,22 @@ import json
 import os
 import re
 import threading
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ed25519  # noqa: E402
 
 MAX_BYTES = 16 * 1024
 ROOM_ENTRY_BYTES = 8 * 1024
 ROOM_ENTRIES = 256
 KNOCK_BYTES = 4 * 1024
+HUB_BYTES = 16 * 1024
+HUB_ENTRIES = 500
+BOARD_BYTES = 1024 * 1024
 
 
 def ws_send(f, data, opcode=2):
@@ -44,12 +52,29 @@ def ws_accept(key):
     return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
 
 
+class Hub:
+    def __init__(self):
+        self.last, self.messages, self.board, self.version, self.sockets = 0, {}, None, 0, {}
+
+    def tell(self, message):
+        for s in list(self.sockets):
+            try:
+                ws_send(s.wfile, json.dumps(message).encode(), 1)
+            except OSError:
+                pass
+
+    def present(self):
+        return {"t": "here", "list": [h for h in self.sockets.values() if h]}
+
+
 class Store:
     def __init__(self):
         self.boxes = {}
         self.rooms = {}
         self.doors = {}             # door -> the handler waiting there
         self.knocks = {}            # id -> answer
+        self.hubs = {}
+
         self.changed = threading.Condition()
         self.answer_delay = 0       # seconds before an answer is stored, to let a local reply win
         self.lose_responses = 0     # answers to store and then report as failed
@@ -132,7 +157,84 @@ def make_handler(store):
                 if store.doors.get(door) is self:
                     del store.doors[door]
 
+        def hub(self):
+            m = re.fullmatch(r"/v1/(?:hub/([0-9a-f]{64})(/board)?|inbox/([0-9a-f]{64}))", urlparse(self.path).path)
+            if not m:
+                return None
+            with store.changed:
+                return store.hubs.setdefault(m[1] or "inbox:" + m[3], Hub()), bool(m[2]), m[3]
+
+        def query(self, key, other):
+            return (parse_qs(urlparse(self.path).query).get(key) or [other])[0]
+
+        def stay(self, hub, inbox):
+            key = self.headers.get("Sec-WebSocket-Key")
+            if not key:
+                return self.reply(405, b"Method not allowed")
+            if inbox:
+                t = self.query("time", "0")
+                if abs(time.time() - int(t)) > 600 or not ed25519.verify(inbox, f"crane-inbox\n{inbox}\n{t}".encode(), self.query("sig", "")):
+                    return self.reply(403, b"That inbox is not yours")
+            self.send_response(101)
+            for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", ws_accept(key))):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            with store.changed:
+                for n, d in sorted(hub.messages.items()):
+                    if n > int(self.query("after", "0")):
+                        ws_send(self.wfile, json.dumps({"t": "m", "n": n, "d": d}).encode(), 1)
+                ws_send(self.wfile, json.dumps({"t": "board", "v": hub.version}).encode(), 1)
+                if inbox:
+                    for old in list(hub.sockets):
+                        ws_send(old.wfile, b"", 8)
+                    hub.sockets.clear()
+                hub.sockets[self] = None
+                if not inbox:
+                    ws_send(self.wfile, json.dumps(hub.present()).encode(), 1)
+            try:
+                while True:
+                    kind, data = ws_read(self.rfile)
+                    if kind == 8:
+                        break
+                    with store.changed:
+                        if kind == 9:
+                            ws_send(self.wfile, data, 10)
+                        elif kind == 1 and data == b"ping":
+                            ws_send(self.wfile, b"pong", 1)
+                        elif kind == 1:
+                            m = json.loads(data)
+                            if inbox:
+                                hub.messages = {n: d for n, d in hub.messages.items() if n > m.get("done", 0)}
+                            elif self in hub.sockets:
+                                hub.sockets[self] = m.get("here")
+                                hub.tell(hub.present())
+            except OSError:
+                pass
+            with store.changed:
+                if hub.sockets.pop(self, None):
+                    hub.tell(hub.present())
+
         def do_POST(self):
+            if h := self.hub():
+                length = int(self.headers.get("Content-Length", "0"))
+                if h[1]:
+                    return self.reply(405, b"Method not allowed")
+                if length <= 0 or length > HUB_BYTES:
+                    return self.reply(413, b"Message too large or empty")
+                data = base64.b64encode(self.rfile.read(length)).decode()
+                with store.changed:
+                    n = 0
+                    if self.query("keep", "1") != "0":
+                        if len(h[0].messages) >= HUB_ENTRIES:
+                            if h[2]:
+                                return self.reply(507, b"This inbox is full")
+                            del h[0].messages[min(h[0].messages)]
+                        n = h[0].last = h[0].last + 1
+                        h[0].messages[n] = data
+                    h[0].tell({"t": "m", "n": n, "d": data})
+                return self.reply(201, str(n).encode())
             door = self.door()
             if not door:
                 return self.reply(404, b"Not found")
@@ -152,6 +254,19 @@ def make_handler(store):
             self.reply(200, answer, "application/octet-stream")
 
         def do_PUT(self):
+            if h := self.hub():
+                length = int(self.headers.get("Content-Length", "0"))
+                if not h[1]:
+                    return self.reply(405, b"Method not allowed")
+                if length <= 0 or length > BOARD_BYTES:
+                    return self.reply(413, b"Board too large or empty")
+                body = self.rfile.read(length)
+                with store.changed:
+                    if self.query("over", "0") != str(h[0].version):
+                        return self.reply(409, b"Changed meanwhile")
+                    h[0].board, h[0].version = body, h[0].version + 1
+                    h[0].tell({"t": "board", "v": h[0].version})
+                return self.reply(201, str(h[0].version).encode())
             if self.path.startswith("/v1/room/"):
                 r = self.room()
                 if not r or not r[1]:
@@ -194,6 +309,17 @@ def make_handler(store):
         def do_GET(self):
             if self.door():
                 return self.wait_at_door(self.door())
+            if h := self.hub():
+                if not h[1]:
+                    return self.stay(h[0], h[2])
+                with store.changed:
+                    board, version = h[0].board, h[0].version
+                self.send_response(200 if board else 404)
+                board = board or b"Empty"
+                for k, v in (("Content-Length", len(board)), ("x-version", version)):
+                    self.send_header(k, str(v))
+                self.end_headers()
+                return self.wfile.write(board)
             if self.path.startswith("/v1/room/"):
                 r = self.room()
                 if not r or r[1]:

@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ed25519  # noqa: E402
 from mailbox_server import ws_accept, ws_read  # noqa: E402
 
 
@@ -36,7 +37,7 @@ class Waiting:
         s = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=30)
         self.s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname) if u.scheme == "https" else s
         key = base64.b64encode(os.urandom(16)).decode()
-        self.s.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        self.s.sendall((f"GET {u.path}{'?' + u.query if u.query else ''} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                         f"User-Agent: Crane-test/1\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         self.f = self.s.makefile("rb")
         head = b""
@@ -49,10 +50,19 @@ class Waiting:
     def read(self):
         return ws_read(self.f)
 
-    def send(self, data):       # a client masks what it sends
+    def line(self, kind="m"):
+        """The next message of one kind."""
+        while True:
+            op, data = self.read()
+            assert op == 1, (op, data)
+            m = json.loads(data) if data != b"pong" else {"t": "pong"}
+            if m["t"] == kind:
+                return m
+
+    def send(self, data, kind=2):       # a client masks what it sends
         mask = os.urandom(4)
         size = bytes([0x80 | len(data)]) if len(data) < 126 else b"\xfe" + len(data).to_bytes(2, "big")
-        self.s.sendall(b"\x82" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        self.s.sendall(bytes([0x80 | kind]) + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
     def close(self):
         self.f.close()
@@ -81,6 +91,63 @@ def check_doors(base):
         assert time.time() < until, "a door stays open after its owner left"
         time.sleep(0.5)
     print(f"meeting point at {base}: doors OK")
+
+
+def check_hubs(base):
+    b64 = lambda b: base64.b64encode(b).decode()
+    hub = f"{base}/v1/hub/{os.urandom(32).hex()}"
+    assert call("POST", hub, b"one") == (201, b"1") and call("POST", hub, b"two") == (201, b"2")
+    a, b = Waiting(hub), Waiting(hub + "?after=1")
+    assert [a.line()["d"], a.line()["d"]] == [b64(b"one"), b64(b"two")] and b.line() == {"t": "m", "n": 2, "d": b64(b"two")}
+    began = time.time()
+    assert call("POST", hub + "?keep=0", b"now") == (201, b"0")
+    assert a.line()["d"] == b.line()["d"] == b64(b"now")
+    print(f"  pushed in {(time.time() - began) * 1000:.0f} ms, including the request")
+    # The board: replaced only by somebody who saw the newest one.
+    assert call("GET", hub + "/board")[0] == 404
+    assert call("PUT", hub + "/board?over=0", b"B1" * 200000) == (201, b"1")
+    assert call("PUT", hub + "/board?over=0", b"late")[0] == 409
+    while a.line("board")["v"] != 1:
+        pass
+    assert call("GET", hub + "/board") == (200, b"B1" * 200000)
+    assert call("PUT", hub + "/board?over=1", b"x" * (1024 * 1024 + 1))[0] == 413
+    # Who is here, and who left.
+    a.send(json.dumps({"here": "ann"}).encode(), 1)
+    while b.line("here")["list"] != ["ann"]:
+        pass
+    a.send(b"ping", 1)
+    a.line("pong")
+    a.close()
+    while b.line("here")["list"]:
+        pass
+    b.close()
+    # An inbox: anyone writes, only its owner reads, and what was read is gone.
+    seed = os.urandom(32)
+    key = ed25519.public(seed)
+    inbox = f"{base}/v1/inbox/{key}"
+
+    def mine(by=seed, at=None):
+        t = int(time.time()) if at is None else at
+        return f"{inbox}?time={t}&sig=" + ed25519.sign(by, f"crane-inbox\n{key}\n{t}".encode())
+
+    assert call("POST", inbox, b"hi") == (201, b"1") and call("POST", inbox, b"x" * (16 * 1024 + 1))[0] == 413
+    for wrong in inbox, mine(os.urandom(32)), mine(at=int(time.time()) - 3600):
+        try:
+            Waiting(wrong)
+        except AssertionError as e:
+            assert b"403" in e.args[0], e
+        else:
+            raise AssertionError("somebody else can read this inbox")
+    me = Waiting(mine())
+    assert me.line()["d"] == b64(b"hi")
+    me.send(b'{"done":1}', 1)
+    assert call("POST", inbox, b"again") == (201, b"2") and me.line()["n"] == 2
+    me.close()
+    me = Waiting(mine())
+    assert me.line()["n"] == 2
+    me.close()
+    assert call("PUT", inbox + "/board?over=0", b"x")[0] == 404
+    print(f"meeting point at {base}: hubs and inboxes OK")
 
 
 def check(base):
@@ -131,6 +198,7 @@ def check(base):
     assert call("PUT", f"{room}/NOT-HEX", b"x")[0] == 404
     assert call("PUT", room, b"x")[0] in (404, 405)
     check_doors(base)
+    check_hubs(base)
     print(f"meeting point at {base}: write-once slots, waiting reads, limits, delete and rooms OK")
 
 
