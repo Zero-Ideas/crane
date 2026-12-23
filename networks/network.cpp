@@ -75,8 +75,10 @@ Record Admin::revokeAdmission(const std::string& id, int64_t now) { return make(
 Record Admin::grant(const std::string& m, const std::string& d, const std::string& role, int64_t now) { return make("member-grant", {{"member", m}, {"device", d}, {"role", role}}, now); }
 Record Admin::tombstone(const std::string& m, int64_t now) { return make("member-tombstone", {{"member", m}}, now); }
 Record Admin::checkpoint(const Heads& h, int64_t valid, int64_t now) { return make("checkpoint", {{"seq", h.seq}, {"head", h.head}, {"expires", now + valid}}, now); }
-Record Admin::bind(const CatalogBinding& b, int64_t now) {
-    return make("catalog-bind", {{"publisher", b.publisher}, {"package", b.package}, {"audience", b.audience}, {"branches", b.branches}, {"mirrors", b.mirrors}, {"redistribution", b.redistribution}}, now);
+Record Admin::bind(const CatalogBinding& b, int64_t now, const json& extra) {
+    json payload = extra.is_object() ? extra : json::object();
+    payload.update({{"publisher", b.publisher}, {"package", b.package}, {"audience", b.audience}, {"branches", b.branches}, {"mirrors", b.mirrors}, {"redistribution", b.redistribution}});
+    return make("catalog-bind", payload, now);
 }
 Record Admin::post(const std::string& channel, int64_t revision, const std::string& md, int64_t now) { return make("post", {{"channel", channel}, {"revision", revision}, {"markdown", md}}, now); }
 Record Admin::inviteRecord(const std::string& id, int64_t maxUses, int64_t expires, int64_t now) { return make("invite", {{"id", id}, {"max", maxUses}, {"expires", expires}}, now); }

@@ -156,7 +156,8 @@ public:
     Record grant(const std::string& memberId, const std::string& devicePub, const std::string& role, int64_t now);
     Record tombstone(const std::string& memberId, int64_t now);
     Record checkpoint(const Heads& heads, int64_t validSeconds, int64_t now);
-    Record bind(const CatalogBinding& b, int64_t now);
+    // `extra`: more payload fields that replicas keep but do not interpret (category, source, title).
+    Record bind(const CatalogBinding& b, int64_t now, const json& extra = json::object());
     Record post(const std::string& channel, int64_t revision, const std::string& markdown, int64_t now);
     Record inviteRecord(const std::string& inviteId, int64_t maxUses, int64_t expires, int64_t now);
     Record revokeInvite(const std::string& inviteId, int64_t now);

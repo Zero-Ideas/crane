@@ -4,6 +4,7 @@
 // background thread; the tunnel polls for results from its tick and never blocks. Destroying a Mailbox cancels
 // whatever is still running.
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -14,6 +15,12 @@
 namespace crane {
 // The meeting point Crane uses: CRANE_RENDEZVOUS (a URL, or "off"), else the one built in. Empty: none.
 std::string meetingPoint();
+
+// Rooms on the meeting point: short-lived entries that can be replaced, for presence and inboxes. Blocking calls
+// for background threads. Each throws std::runtime_error with a sentence when the meeting point cannot be used.
+void roomPut(const std::string& base,const std::string& room,const std::string& key,const std::string& data,int ttlSeconds);
+std::map<std::string,std::string> roomList(const std::string& base,const std::string& room);
+void roomDelete(const std::string& base,const std::string& room,const std::string& key);
 
 class Mailbox {
 public:
@@ -27,8 +34,9 @@ public:
     void put(const std::string& slot,std::string data);
     // Waits for `slot` until it arrives, giving up after `seconds`. received() hands it over once.
     void watch(const std::string& slot,int seconds);
-    // Forgets the mailbox on the server. Best effort.
-    void remove();
+    // Forgets the mailbox on the server. Best effort. `wait`: returns once the server has answered (or gave up),
+    // for callers that may exit right after.
+    void remove(bool wait=false);
 
     bool posted();
     bool conflict();

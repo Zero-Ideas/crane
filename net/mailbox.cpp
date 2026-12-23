@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <stdexcept>
+#include <sodium.h>
+#include "json.hpp"
 
 namespace crane {
 namespace {
@@ -12,7 +15,7 @@ namespace {
 struct Reply { long status=0; std::string body; std::string error; };
 size_t collect(char* p,size_t s,size_t n,void* out){
     auto* r=static_cast<std::string*>(out);
-    if(r->size()+s*n>64*1024)return 0;   // more than any message: refuse
+    if(r->size()+s*n>4*1024*1024)return 0;   // more than any message or room listing: refuse
     r->append(p,s*n);return s*n;
 }
 int stopIfCancelled(void* flag,curl_off_t,curl_off_t,curl_off_t,curl_off_t){
@@ -101,8 +104,9 @@ void Mailbox::watch(const std::string& slot,int seconds){
         if(!s->cancel&&!s->got)s->failure=lastError.empty()?"timeout":"Could not reach the meeting point ("+lastError+")";
     });
 }
-void Mailbox::remove(){
+void Mailbox::remove(bool wait){
     auto url=base+"/v1/"+box;
+    if(wait){request("DELETE",url,nullptr,10,state->cancel);return;}
     // Detached: closing a tunnel must not wait for this. It owns copies of everything it uses.
     std::thread([url]{std::atomic<bool> never{false};request("DELETE",url,nullptr,10,never);}).detach();
 }
@@ -113,4 +117,34 @@ std::optional<std::string> Mailbox::received(){
     auto r=std::move(state->got);state->got.reset();return r;
 }
 std::string Mailbox::failure(){std::lock_guard l(state->m);return state->failure;}
+namespace {
+std::runtime_error roomError(const Reply& r){
+    return std::runtime_error("Could not reach the meeting point ("+(r.error.empty()?"status "+std::to_string(r.status):r.error)+")");
+}
+}
+void roomPut(const std::string& base,const std::string& room,const std::string& key,const std::string& data,int ttl){
+    std::atomic<bool> never{false};
+    auto r=request("PUT",base+"/v1/room/"+room+"/"+key+"?ttl="+std::to_string(ttl),&data,20,never);
+    if(r.status!=201)throw roomError(r);
+}
+std::map<std::string,std::string> roomList(const std::string& base,const std::string& room){
+    std::atomic<bool> never{false};
+    auto r=request("GET",base+"/v1/room/"+room,nullptr,20,never);
+    if(r.status!=200)throw roomError(r);
+    auto doc=nlohmann::json::parse(r.body,nullptr,false);
+    if(!doc.is_object()||!doc.contains("entries")||!doc["entries"].is_object())throw std::runtime_error("The meeting point answered strangely");
+    std::map<std::string,std::string> out;
+    for(auto& [k,v]:doc["entries"].items()){
+        if(!v.is_string())continue;
+        auto text=v.get<std::string>();
+        std::string bytes(text.size(),'\0');size_t n=0;
+        if(sodium_base642bin((unsigned char*)bytes.data(),bytes.size(),text.data(),text.size(),nullptr,&n,nullptr,sodium_base64_VARIANT_ORIGINAL)!=0)continue;
+        bytes.resize(n);out[k]=std::move(bytes);
+    }
+    return out;
+}
+void roomDelete(const std::string& base,const std::string& room,const std::string& key){
+    std::atomic<bool> never{false};
+    request("DELETE",base+"/v1/room/"+room+"/"+key,nullptr,10,never);
+}
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Crane VERSION 0.1.1 LANGUAGES C CXX)
+project(Crane VERSION 0.1.2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -180,6 +180,9 @@ endforeach()
 target_link_libraries(crane_module_packages PRIVATE crane_studio crane_https)
 target_link_libraries(crane_module_studio PRIVATE crane_studio crane_https crane_engine)
 target_link_libraries(crane_module_networks PRIVATE crane_networks crane_authoring crane_https crane_engine)
+if(WIN32)
+  target_link_libraries(crane_module_networks PRIVATE ole32 shell32)   # the file picker for sending to members
+endif()
 # Loads installed modules through the same host code as the desktop (modules/host.hpp).
 add_executable(crane_module_check tests/module_check.cpp ${IMGUI_CORE})
 target_include_directories(crane_module_check PRIVATE modules ${I} ${D})
@@ -280,7 +283,10 @@ add_test(NAME desktop_startup COMMAND Crane --smoke-test)
 set_tests_properties(desktop_startup PROPERTIES TIMEOUT 20 ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
 add_test(NAME launcher_startup COMMAND CraneLauncher --profile ${CMAKE_BINARY_DIR}/launcher-test --smoke-test)
 add_test(NAME launcher_workflow COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher_cli.py $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:cranectl>)
-set_tests_properties(launcher_startup launcher_workflow PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
+# Network invites by code through a local stand-in for the meeting point: no files change hands.
+add_test(NAME network_invite_code COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/network_code.py $<TARGET_FILE:CraneLauncher>)
+set_tests_properties(network_invite_code PROPERTIES TIMEOUT 300)
+set_tests_properties(launcher_startup launcher_workflow network_invite_code PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
 add_executable(crane_argv_probe tests/argv_probe.cpp)
 add_test(NAME launcher_start_and_uninstall COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher_flow.py
   $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:crane_argv_probe>)

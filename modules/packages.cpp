@@ -67,7 +67,9 @@ struct Packages final:module::Feature {
                         auto saved=json::parse(read(apps.slotPath(k)/"page.json",1<<20));
                         if(saved.at("version")==r->version&&saved.at("digest")==r->digest)page=saved.at("page");
                     }catch(const std::exception&){} // local applications still work without the optional page
-                    entries.push_back({{"root",root.path().filename().string()},{"publisher",k.publisher},{"package",k.package},{"branch",k.slot},{"version",r->version},{"launch",r->launch},{"page",page},{"pending",bool(apps.pending(k))}});
+                    json source=nullptr;
+                    try{source=json::parse(read(apps.slotPath(k)/"source.json",1<<20));}catch(const std::exception&){}
+                    entries.push_back({{"source",source},{"root",root.path().filename().string()},{"publisher",k.publisher},{"package",k.package},{"branch",k.slot},{"version",r->version},{"launch",r->launch},{"page",page},{"pending",bool(apps.pending(k))}});
                 }
             }
             return entries;
@@ -134,6 +136,8 @@ struct Packages final:module::Feature {
         auto result=packages::installRelease(apps,*src.repo,src.session,src.reader,src.targets,package,branch,ptr.version,home/"staging"/root,false,r.digest);
         packages::PackageId installed{r.publisher,package,branch};
         auto slot=apps.slotPath(installed);
+        // Where it came from, so it can be shared (a network's package list) and fetched again by others.
+        try{save(slot/"source.json",{{"location",origin},{"root",json::parse(src.anchor.rootBytes)}});}catch(const std::exception&){}
         if(result==packages::Activation::Active){
             packages::Launcher(apps).acknowledge(installed,ptr.version,r.permissions);
             if(auto receipt=apps.receipt(installed);receipt&&receipt->version==ptr.version){

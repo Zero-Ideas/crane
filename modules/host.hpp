@@ -161,6 +161,21 @@ class Host {
     static int active(void* self,const char* id){
         auto* h=static_cast<Host*>(self);return id&&h->enabled.count(id)?1:0;
     }
+    static int call(void* self,const char* args,const char** result){
+        thread_local std::string reply;
+        try{
+            auto a=json::parse(args?args:"").get<std::vector<std::string>>();
+            if(a.empty())throw std::runtime_error("Choose a command");
+            auto owner=ownerOf(a.front());
+            auto* lib=static_cast<Host*>(self)->find(owner);
+            auto* b=bundled(owner);
+            if(!lib)throw std::runtime_error(std::string(b?b->title:"That module")+" is not installed. Add it under Settings > Add or remove modules.");
+            reply=json{{"ok",true},{"result",lib->command(a)}}.dump();
+            *result=reply.c_str();return 0;
+        }catch(const std::exception& e){
+            reply=json{{"ok",false},{"error",e.what()}}.dump();*result=reply.c_str();return 1;
+        }
+    }
 public:
     fs::path root;
     std::set<std::string> enabled;                 // installed and not disabled, as of the last scan
@@ -171,7 +186,7 @@ public:
         featureHome.assign(u.begin(),u.end());engineHome.assign(e.begin(),e.end());
         host.abi=CRANE_MODULE_ABI;host.size=sizeof host;
         host.featureHome=featureHome.c_str();host.engineHome=engineHome.c_str();
-        host.user=this;host.featureActive=active;
+        host.user=this;host.featureActive=active;host.run=call;
     }
     Host(const Host&)=delete;
     Host& operator=(const Host&)=delete;

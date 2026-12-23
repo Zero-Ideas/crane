@@ -358,6 +358,7 @@ struct Desktop {
     }
     char replyIn[1024]={};
     Clock::time_point replyCopied{};
+    bool showAddress=false;   // the public IP stays hidden until asked for
     void identity(const View& v){
         float f=ui::GetFontSize();
         ui::AlignTextToFramePadding();
@@ -372,7 +373,15 @@ struct Desktop {
     // Where this side can be reached, as far as the invitation knows.
     void reach(const View& v){
         if(v.via!="direct")return;
-        if(!v.publicAddress.empty())ui::TextDisabled("Public address   %s",v.publicAddress.c_str());
+        if(!v.publicAddress.empty()){
+            // Hidden unless asked for: screenshots and screen shares should not give away where someone lives.
+            ui::AlignTextToFramePadding();
+            ui::TextDisabled("Reachable over the internet");ui::SameLine();
+            if(showAddress){
+                ui::TextDisabled("%s",v.publicAddress.c_str());ui::SameLine();
+                if(ui::SmallButton("Hide##address"))showAddress=false;
+            }else if(ui::SmallButton("Show address"))showAddress=true;
+        }
         else if(*ice)ui::TextDisabled("No public address found. Only the same network can connect.");
         else ui::TextDisabled("No STUN server set. Only the same network can connect.");
     }
@@ -403,8 +412,9 @@ struct Desktop {
                 reach(v);
                 if(v.via=="direct"&&v.automatic){
                     ui::Spacing();
-                    ui::TextDisabled("They paste it under Join a tunnel. You'll be asked to let them in.");
-                    ui::TextDisabled("The code works once, for 24 hours.");
+                    ui::PushStyleColor(ImGuiCol_Text,ui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                    ui::TextWrapped("They paste it under Join a tunnel. You'll be asked to let them in. The code works once, for 24 hours.");
+                    ui::PopStyleColor();
                 }else if(v.via=="direct"){
                     ui::Spacing();
                     ui::TextDisabled("2. Paste the reply code they send back");

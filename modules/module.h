@@ -38,6 +38,9 @@ typedef struct CraneHost {
     const char* engineHome;      /* the Crane engine profile the module may call over IPC */
     void* user;
     int (*featureActive)(void* user, const char* id);   /* 1 when that feature is installed and enabled */
+    /* Runs another feature's launcher command, with the same arguments and reply as CraneModule.command. The
+     * reply belongs to the host and stays valid until the next call on the same thread. */
+    int (*run)(void* user, const char* args, const char** result);
 } CraneHost;
 
 typedef struct CraneModule {

@@ -3,18 +3,31 @@
 PUT /v1/<box>/<slot> stores once (409 after), GET ?wait=N waits up to N seconds (404 when absent),
 DELETE /v1/<box> closes the mailbox: later requests get 410. <box> is 64 hex characters, <slot> is offer or answer, 16 KiB at most.
 """
+import base64
+import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 MAX_BYTES = 16 * 1024
+ROOM_ENTRY_BYTES = 8 * 1024
+ROOM_ENTRIES = 256
 
 
 class Store:
     def __init__(self):
         self.boxes = {}
+        self.rooms = {}
         self.changed = threading.Condition()
+
+    def live(self, room):
+        now = time.monotonic()
+        entries = self.rooms.setdefault(room, {})
+        for k in [k for k, (_, until) in entries.items() if until <= now]:
+            del entries[k]
+        return entries
 
 
 def make_handler(store):
@@ -43,7 +56,33 @@ def make_handler(store):
                 return None
             return parts[1], (parts[2] if len(parts) == 3 else None), parse_qs(url.query)
 
+        def room(self):
+            url = urlparse(self.path)
+            parts = [p for p in url.path.split("/") if p]
+            if len(parts) < 3 or parts[:2] != ["v1", "room"] or not re.fullmatch(r"[0-9a-f]{64}", parts[2]):
+                return None
+            if len(parts) == 4 and not re.fullmatch(r"[0-9a-f]{1,64}", parts[3]):
+                return None
+            if len(parts) > 4:
+                return None
+            return parts[2], (parts[3] if len(parts) == 4 else None), parse_qs(url.query)
+
         def do_PUT(self):
+            if self.path.startswith("/v1/room/"):
+                r = self.room()
+                if not r or not r[1]:
+                    return self.reply(404, b"Not found")
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > ROOM_ENTRY_BYTES:
+                    return self.reply(413, b"Entry too large or empty")
+                body = self.rfile.read(length)
+                ttl = min(86400, max(10, int((r[2].get("ttl") or ["120"])[0] or 120)))
+                with store.changed:
+                    entries = store.live(r[0])
+                    if r[1] not in entries and len(entries) >= ROOM_ENTRIES:
+                        return self.reply(507, b"Room is full")
+                    entries[r[1]] = (body, time.monotonic() + ttl)
+                return self.reply(201)
             r = self.route()
             if not r or not r[1]:
                 return self.reply(404, b"Not found")
@@ -62,6 +101,13 @@ def make_handler(store):
             self.reply(201)
 
         def do_GET(self):
+            if self.path.startswith("/v1/room/"):
+                r = self.room()
+                if not r or r[1]:
+                    return self.reply(404, b"Not found")
+                with store.changed:
+                    entries = {k: base64.b64encode(v).decode() for k, (v, _) in store.live(r[0]).items()}
+                return self.reply(200, json.dumps({"entries": entries}).encode(), "application/json")
             r = self.route()
             if not r or not r[1]:
                 return self.reply(404, b"Not found")
@@ -77,6 +123,13 @@ def make_handler(store):
             self.reply(200, found, "application/octet-stream")
 
         def do_DELETE(self):
+            if self.path.startswith("/v1/room/"):
+                r = self.room()
+                if not r or not r[1]:
+                    return self.reply(404, b"Not found")
+                with store.changed:
+                    store.live(r[0]).pop(r[1], None)
+                return self.reply(204)
             r = self.route()
             if not r or r[1]:
                 return self.reply(404, b"Not found")

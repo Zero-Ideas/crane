@@ -11,17 +11,38 @@
 //
 // <box> is 64 hex characters; <slot> is "offer" or "answer"; a message is at most 16 KiB. A mailbox is deleted
 // 24 hours after it was created. Each mailbox is a Durable Object, so both sides see the same state at once.
+//
+// Rooms hold short-lived entries that can be overwritten: who in a network is online, and a device's inbox of file
+// offers. Crane seals every entry (rooms are named by hashes of keys only network members hold), so this sees
+// random bytes under random names.
+//
+//   PUT    /v1/room/<room>/<key>?ttl=S   store or replace an entry for S seconds (at most a day, default 120)
+//   GET    /v1/room/<room>               every live entry: {"entries": {key: base64}}
+//   DELETE /v1/room/<room>/<key>         remove one entry
+//
+// <room> is 64 hex characters, <key> 1 to 64; an entry is at most 8 KiB and a room holds at most 256 entries.
 
 const SLOTS = new Set(["offer", "answer"]);
 const MAX_BYTES = 16 * 1024;
 const LIFETIME_MS = 24 * 60 * 60 * 1000;
 const MAX_WAIT_S = 25;
+const ROOM_ENTRY_BYTES = 8 * 1024;
+const ROOM_ENTRIES = 256;
+const ROOM_TTL_MAX_S = 24 * 60 * 60;
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length === 0 && request.method === "GET") return text(200, "Crane meeting point. See github.com/Zero-Ideas/crane.");
+    if (parts[0] === "v1" && parts[1] === "room") {
+      if (!/^[0-9a-f]{64}$/.test(parts[2] || "")) return text(404, "Not found");
+      if (parts.length === 4 && !/^[0-9a-f]{1,64}$/.test(parts[3])) return text(404, "Not found");
+      const ok = (parts.length === 3 && request.method === "GET") ||
+                 (parts.length === 4 && (request.method === "PUT" || request.method === "DELETE"));
+      if (!ok) return text(parts.length > 4 ? 404 : 405, "Not found");
+      return env.ROOM.get(env.ROOM.idFromName(parts[2])).fetch(request);
+    }
     if (parts[0] !== "v1" || !/^[0-9a-f]{64}$/.test(parts[1] || "")) return text(404, "Not found");
     if (parts.length === 3 && !SLOTS.has(parts[2])) return text(404, "Unknown slot");
     if (parts.length > 3 || (parts.length === 2 && request.method !== "DELETE")) return text(404, "Not found");
@@ -81,6 +102,67 @@ export class Mailbox {
   async alarm() {
     await this.state.storage.deleteAll();
   }
+}
+
+export class Room {
+  constructor(state) {
+    this.state = state;
+  }
+
+  async live() {
+    const now = Date.now();
+    const all = await this.state.storage.list();
+    const out = new Map();
+    const dead = [];
+    for (const [key, value] of all) {
+      if (value.until <= now) dead.push(key);
+      else out.set(key, value);
+    }
+    if (dead.length) await this.state.storage.delete(dead);
+    return out;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const key = url.pathname.split("/").filter(Boolean)[3];
+    if (request.method === "DELETE") {
+      await this.state.storage.delete(key);
+      return text(204, "");
+    }
+    if (request.method === "PUT") {
+      const length = Number(request.headers.get("content-length") || "0");
+      if (length > ROOM_ENTRY_BYTES) return text(413, "Entry too large");
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (body.length === 0 || body.length > ROOM_ENTRY_BYTES) return text(413, "Entry too large or empty");
+      const ttl = Math.min(ROOM_TTL_MAX_S, Math.max(10, Number(url.searchParams.get("ttl") || "120") || 120));
+      const entries = await this.live();
+      if (!entries.has(key) && entries.size >= ROOM_ENTRIES) return text(507, "Room is full");
+      const until = Date.now() + ttl * 1000;
+      await this.state.storage.put(key, { data: body, until });
+      const alarm = await this.state.storage.getAlarm();
+      if (alarm === null || alarm > until) await this.state.storage.setAlarm(until);
+      return text(201, "");
+    }
+    const entries = {};
+    for (const [k, v] of await this.live()) entries[k] = base64(v.data);
+    return new Response(JSON.stringify({ entries }), {
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    });
+  }
+
+  async alarm() {
+    const left = await this.live();
+    let next = null;
+    for (const v of left.values()) if (next === null || v.until < next) next = v.until;
+    if (next !== null) await this.state.storage.setAlarm(next);
+  }
+}
+
+function base64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
 }
 
 function text(status, body) {

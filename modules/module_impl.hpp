@@ -39,6 +39,17 @@ inline fs::path u8(const char* s){return fs::path(std::u8string((const char8_t*)
 inline bool active(const char* id){return host&&host->featureActive&&host->featureActive(host->user,id)==1;}
 inline bool hasUi(){return host&&host->imguiContext;}
 
+// Runs another feature's command (Packages for Networks, say) through the host.
+inline json callFeature(const Args& a){
+    if(!host||!host->run)throw std::runtime_error("This Crane cannot run other modules' commands");
+    const char* out=nullptr;
+    int rc=host->run(host->user,json(a).dump().c_str(),&out);
+    auto reply=json::parse(out?out:"",nullptr,false);
+    if(!reply.is_object())throw std::runtime_error("Invalid reply from another module");
+    if(rc!=0||!reply.value("ok",false))throw std::runtime_error(reply.value("error",std::string("Command failed")));
+    return reply.contains("result")?reply["result"]:json();
+}
+
 // Runs one command at a time off the UI thread and hands the reply back on it. Shared by the module windows.
 struct Runner {
     std::future<json> pending;
