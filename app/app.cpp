@@ -92,7 +92,7 @@ struct Desktop {
     std::vector<Delivery> history;
     bool cacheReadable=true;
     std::string uiError;
-    bool settings=false,about=false;
+    bool settings=false,about=false,credits=false;
     std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> featureWindow{nullptr,SDL_DestroyProcess};
     // Modules the launcher installed (modules/host.hpp). The feature root follows the launcher's rule: <home>/Launcher,
     // or the profile itself when the launcher started Crane with --profile. A missing or broken module never stops
@@ -321,6 +321,7 @@ struct Desktop {
         if(ui::BeginMenu("Settings")){
             if(ui::MenuItem("Preferences..."))settings=true;
             if(ui::MenuItem("Add or remove modules...",nullptr,false,!featureWindow))openModules();
+            if(ui::MenuItem("Credits..."))credits=true;
             ui::EndMenu();
         }
         if(ui::BeginMenu("Help")){
@@ -696,6 +697,13 @@ struct Desktop {
             if(ui::Button("Done")){
                 std::ofstream(home/"profile.txt")<<name<<'\n'<<broker<<'\n';ui::CloseCurrentPopup();
             }
+            ui::EndPopup();
+        }
+        if(credits){ui::OpenPopup("Credits");credits=false;}
+        if(ui::BeginPopupModal("Credits",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            ui::TextUnformatted("Logo");ui::SameLine(6*ui::GetFontSize());ui::TextUnformatted("Josh");ui::SameLine();
+            ui::TextLinkOpenURL("github.com/joshcayo","https://github.com/joshcayo");
+            ui::Spacing();if(ui::Button("Close",{9*ui::GetFontSize(),0}))ui::CloseCurrentPopup();
             ui::EndPopup();
         }
         if(about){ui::OpenPopup("About Crane");about=false;}
