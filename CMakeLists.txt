@@ -195,6 +195,22 @@ endif()
 add_executable(crane_module_check tests/module_check.cpp ${IMGUI_CORE})
 target_include_directories(crane_module_check PRIVATE modules ${I} ${D})
 target_link_libraries(crane_module_check PRIVATE unofficial-sodium::sodium)
+# Build Helper: a Crane package (not a module) that shares compiles out between computers. See docs/build-helper.md.
+if(WIN32)
+  add_library(build_helper STATIC buildhelper/util.cpp buildhelper/sandbox.cpp buildhelper/compile.cpp buildhelper/store.cpp
+    buildhelper/wire.cpp buildhelper/work.cpp buildhelper/boss.cpp buildhelper/node.cpp)
+  target_include_directories(build_helper PUBLIC buildhelper)
+  target_link_libraries(build_helper PUBLIC crane_core ZLIB::ZLIB advapi32 userenv version crypt32 ole32 shell32)
+  add_executable(BuildHelper WIN32 buildhelper/app.cpp)
+  target_include_directories(BuildHelper PRIVATE app)
+  target_link_libraries(BuildHelper PRIVATE build_helper imgui)
+  add_executable(bhcc buildhelper/launch.cpp)
+  # The folder Package Studio publishes.
+  add_custom_target(build_helper_package
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/build-helper-package
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:BuildHelper> $<TARGET_FILE:bhcc> ${CMAKE_BINARY_DIR}/build-helper-package
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/docs/build-helper.md ${CMAKE_BINARY_DIR}/build-helper-package/README.md VERBATIM)
+endif()
 add_executable(CraneBroker broker/broker.cpp)
 target_link_libraries(CraneBroker PRIVATE crane_core)
 # Signs the releases folder for the update channel. Keys stay outside the project (docs/distribution/publishing.md).
@@ -309,6 +325,11 @@ set_tests_properties(people PROPERTIES TIMEOUT 240)
 add_test(NAME network_invite_code COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/network_code.py $<TARGET_FILE:CraneLauncher>)
 set_tests_properties(network_invite_code PROPERTIES TIMEOUT 300)
 set_tests_properties(launcher_startup launcher_workflow network_invite_code people studio_form package_download package_code PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
+if(WIN32)
+  add_test(NAME build_helper COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/build_helper.py $<TARGET_FILE:BuildHelper> $<TARGET_FILE:bhcc>)
+  add_test(NAME build_helper_room COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/build_helper.py $<TARGET_FILE:BuildHelper> $<TARGET_FILE:bhcc> 12)
+  set_tests_properties(build_helper build_helper_room PROPERTIES TIMEOUT 300)
+endif()
 add_executable(crane_argv_probe tests/argv_probe.cpp)
 add_test(NAME launcher_start_and_uninstall COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher_flow.py
   $<TARGET_FILE:CraneLauncher> $<TARGET_FILE:crane_argv_probe>)
