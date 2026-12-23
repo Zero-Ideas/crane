@@ -84,24 +84,33 @@ std::string buildRelease(const std::string& text, const fs::path& dist, size_t c
     json artifacts = json::array();
     for (auto& a : pkg.artifacts) {
         auto file = dist / baseName(a.file);
-        auto bytes = slurp(file);
+        // Read in pieces: a build can be larger than memory. Bigger ones get bigger pieces, so the signed list of hashes stays small.
+        uint64_t size = fs::file_size(file);
+        size_t piece = chunk; while (size / piece > 1024 && piece < (16u << 20)) piece *= 2;
         json sums = json::array();
-        for (size_t at = 0; at < bytes.size(); at += chunk) sums.push_back(tuf::sha256Hex(bytes.substr(at, chunk)));
+        {
+            std::ifstream in(file, std::ios::binary);
+            std::string buf;
+            for (uint64_t at = 0; at < size; at += buf.size()) {
+                buf.resize((size_t)std::min<uint64_t>(piece, size - at));
+                if (!in.read(buf.data(), (std::streamsize)buf.size())) throw tuf::Error(Err::Storage, "cannot read " + file.string());
+                sums.push_back(tuf::sha256Hex(buf));
+            }
+        }
+        auto whole = release::sha256OfFile(file);
         json inventory = json::array();
         auto fmt = packages::formatOf(file.filename().string());
         if (fmt == packages::Format::Single) {
             auto entry = !a.entry.empty() ? a.entry : !pkg.entry.empty() ? pkg.entry : file.filename().string();
-            inventory.push_back({{"path", entry}, {"size", bytes.size()}, {"sha256", tuf::sha256Hex(bytes)}});
+            inventory.push_back({{"path", entry}, {"size", size}, {"sha256", whole}});
         } else {
-            unsigned char r[6]; randombytes_buf(r, sizeof r);
-            auto scratch = fs::temp_directory_path() / ("crane-build-" + tuf::toHex(r, sizeof r));
-            struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{scratch};
-            try { for (auto& e : packages::extract(file, fmt, scratch)) if (!e.directory) inventory.push_back({{"path", e.path}, {"size", e.size}, {"sha256", e.sha256}}); }
+            packages::ExtractLimits look; look.write = false;      // the same reader an install uses, without filling the disk
+            try { for (auto& e : packages::extract(file, fmt, fs::temp_directory_path() / "crane-build-unused", look)) if (!e.directory) inventory.push_back({{"path", e.path}, {"size", e.size}, {"sha256", e.sha256}}); }
             catch (const tuf::Error& e) { throw BuildFailure({{"UNSAFE_ARCHIVE", "artifact " + a.os + "/" + a.arch, e.what(), "Rebuild the archive without links, special files or unsafe paths.", false}}); }
         }
         std::sort(inventory.begin(), inventory.end(), [](const json& x, const json& y) { return x["path"] < y["path"]; });
-        json art = {{"os", a.os}, {"arch", a.arch}, {"file", baseName(a.file)}, {"sha256", tuf::sha256Hex(bytes)}, {"size", bytes.size()},
-                    {"chunks", {{"size", chunk}, {"sha256", sums}}}, {"inventory", inventory}};
+        json art = {{"os", a.os}, {"arch", a.arch}, {"file", baseName(a.file)}, {"sha256", whole}, {"size", size},
+                    {"chunks", {{"size", piece}, {"sha256", sums}}}, {"inventory", inventory}};
         for (auto [k, v] : std::vector<std::pair<const char*, std::string>>{{"min_os", a.minOs}, {"libc", a.libc}, {"min_libc", a.minLibc}, {"entry", a.entry}, {"component", a.component}})
             if (!v.empty()) art[k] = v;
         artifacts.push_back(art);
@@ -212,7 +221,7 @@ PublishResult point(release::Author& a, const std::string& package, const std::s
 
 int64_t branchRevision(release::Author& author, const std::string& package, const std::string& branch) { return revisionOf(author, branchPath(package, branch)); }
 
-PublishResult publish(release::Author& author, const std::string& lockText, const fs::path& dist, int64_t expected) {
+PublishResult publish(release::Author& author, const std::string& lockText, const fs::path& dist, int64_t expected, bool take) {
     auto lock = json::parse(lockText, nullptr, false);
     if (lock.is_discarded() || !lockIsIntact(lock)) throw PublishFailure("LOCK_CHANGED", "the release lock does not match its digest. Rebuild it");
     std::string package = lock["package"]["id"], version = lock["package"]["version"], branch = lock["branch"], digest = lock["digest"];
@@ -225,10 +234,12 @@ PublishResult publish(release::Author& author, const std::string& lockText, cons
     if (revisionOf(author, bpath) != expected) throw PublishFailure("STALE_BRANCH", "the branch moved. Read its current revision and try again");
     json manifestArtifacts = json::array();
     for (auto& a : lock["artifacts"]) {
-        auto bytes = slurp(dist / a["file"].get<std::string>());
-        if (tuf::sha256Hex(bytes) != a["sha256"].get<std::string>()) throw PublishFailure("BUILD_CHANGED", a["file"].get<std::string>() + " changed since the release was built");
         json custom = {{"chunks", a["chunks"]}, {"inventory", a["inventory"]}};
-        author.put(releasePath(package, version, a["file"]), bytes, custom.dump());
+        try { author.putFile(releasePath(package, version, a["file"]), dist / a["file"].get<std::string>(), a["sha256"], custom.dump(), take); }
+        catch (const tuf::Error& e) {
+            if (e.code != Err::LengthOrHash) throw;
+            throw PublishFailure("BUILD_CHANGED", a["file"].get<std::string>() + " changed since the release was built");
+        }
         json m = {{"os", a["os"]}, {"arch", a["arch"]}, {"file", a["file"]}};
         for (auto* k : {"min_os", "libc", "min_libc", "entry", "component"}) if (a.contains(k)) m[k] = a[k];
         manifestArtifacts.push_back(m);

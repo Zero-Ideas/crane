@@ -20,10 +20,10 @@ public:
 };
 
 struct Policy {
-    size_t rootMax = 512000, timestampMax = 16384, snapshotMax = 2000000, targetsMax = 5000000;
+    size_t rootMax = 512000, timestampMax = 16384, snapshotMax = 2000000, targetsMax = 64u << 20;   // a signed list of every file in every package a publisher has
     int maxRootRotations = 256, maxDelegations = 32;
-    size_t aggregateBytes = 64u << 20;
-    std::chrono::milliseconds budget{60000};
+    size_t aggregateBytes = 192u << 20;
+    std::chrono::milliseconds budget{180000};
     const std::atomic<bool>* cancel = nullptr;
     std::function<int64_t()> clock;   // seconds since the epoch. Tests inject one. Defaults to the system clock
 };

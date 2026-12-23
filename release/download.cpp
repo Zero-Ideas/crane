@@ -88,6 +88,8 @@ StageResult Stager::stage(const Descriptor& d, const std::atomic<bool>* cancel) 
             if (hashOf(buf) == want) { have[i] = 1; result.reusedBytes += len; reportDownloaded(len); }
         }
     }
+    if (auto space = fs::space(dir, ec); !ec && (!fs::exists(part, ec) || fs::file_size(part, ec) < (uint64_t)d.length) &&
+        space.available < (uint64_t)d.length + (64ull << 20)) throw Error(Err::Storage, "there is not enough free space to download this");
     {   // make the part file the right size without disturbing verified bytes
         std::fstream f(part, std::ios::binary | std::ios::in | std::ios::out);
         if (!f) { std::ofstream create(part, std::ios::binary); }

@@ -51,6 +51,16 @@ std::string signEnvelope(const json& body, std::vector<const KeyPair*> signers) 
 json hashesOf(const std::string& s) { return {{"sha256", tuf::sha256Hex(s)}}; }
 }
 
+std::string sha256OfFile(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) storage("cannot read " + file.string());
+    crypto_hash_sha256_state st; crypto_hash_sha256_init(&st);
+    std::vector<char> buf(1 << 20);
+    while (in) { in.read(buf.data(), (std::streamsize)buf.size()); if (in.gcount() > 0) crypto_hash_sha256_update(&st, (const unsigned char*)buf.data(), (unsigned long long)in.gcount()); }
+    if (in.bad()) storage("cannot read " + file.string());
+    unsigned char d[32]; crypto_hash_sha256_final(&st, d);
+    return tuf::toHex(d, 32);
+}
 KeyPair KeyPair::generate() { KeyPair k; crypto_sign_keypair(k.pk, k.sk); return k; }
 std::string KeyPair::id() const { return tuf::sha256Hex(tuf::canonical(tuf::parse(keyObject(*this).dump()))); }
 void createPrivate(const fs::path& file,const std::string& bytes) {
@@ -150,6 +160,22 @@ void Author::put(const std::string& path, const std::string& bytes, const std::s
     writeAtomic(targets() / fs::path(path), bytes);
     s_->entries[path] = {(int64_t)bytes.size(), tuf::sha256Hex(bytes), customJson.empty() ? "" : tuf::canonical(tuf::parse(customJson))};
 }
+void Author::putFile(const std::string& path, const fs::path& file, const std::string& sha256, const std::string& customJson, bool take) {
+    if (!tuf::validLogicalPath(path)) throw Error(Err::Malformed, "unsafe target path");
+    auto custom = customJson.empty() ? "" : tuf::canonical(tuf::parse(customJson));
+    auto dst = targets() / fs::path(path), tmp = dst; tmp += ".tmp";
+    std::error_code ec;
+    fs::create_directories(dst.parent_path(), ec);
+    fs::remove(tmp, ec);
+    if (take) { fs::rename(file, tmp, ec); if (ec) take = false; }            // another drive: copy
+    if (!take) { fs::copy_file(file, tmp, fs::copy_options::overwrite_existing, ec); if (ec) { auto why = ec.message(); fs::remove(tmp, ec); storage("cannot copy the package: " + why); } }
+    try {
+        if (sha256OfFile(tmp) != sha256) throw Error(Err::LengthOrHash, "the file changed");   // what will be served, not what was read before
+        auto size = (int64_t)fs::file_size(tmp);
+        fs::rename(tmp, dst);
+        s_->entries[path] = {size, sha256, custom};
+    } catch (...) { fs::remove(tmp, ec); throw; }
+}
 std::vector<std::string> Author::paths() const { std::vector<std::string> out; for (auto& [k, v] : s_->entries) out.push_back(k); return out; }
 void Author::remove(const std::string& path) { s_->entries.erase(path); std::error_code ec; fs::remove(targets() / fs::path(path), ec); }
 
@@ -205,7 +231,8 @@ tuf::Fetch DirSource::fetch(const std::string& name, size_t maxBytes) {
     if (!fs::exists(file, ec)) return {tuf::Fetch::Missing, {}};
     std::ifstream in(file, std::ios::binary);
     if (!in) return {tuf::Fetch::Transient, {}};
-    std::string data(maxBytes + 1, '\0');
+    auto size = fs::file_size(file, ec);
+    std::string data((size_t)std::min<uintmax_t>(ec ? maxBytes : size, maxBytes) + 1, '\0');
     in.read(data.data(), (std::streamsize)data.size());
     data.resize((size_t)in.gcount());
     return {tuf::Fetch::Ok, std::move(data)};

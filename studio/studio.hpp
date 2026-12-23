@@ -21,6 +21,7 @@ json previewPage(const std::string& tomlText);
 
 // Builds the immutable release lock from the manifest and the built files in distDir. The digest covers everything else in it.
 struct BuildFailure : std::runtime_error { std::vector<Diagnostic> diagnostics; explicit BuildFailure(std::vector<Diagnostic> d) : std::runtime_error(d.empty() ? "build failed" : d[0].code + ": " + d[0].message), diagnostics(std::move(d)) {} };
+constexpr size_t MaxLock = 60u << 20;   // the signed list of one release: around 300,000 files
 std::string buildRelease(const std::string& tomlText, const fs::path& distDir, size_t chunkSize = 256 * 1024);
 bool lockIsIntact(const json& lock);   // recomputes the digest
 
@@ -32,7 +33,7 @@ struct PublishResult { int64_t branchRevision = 0; std::string releaseDigest; };
 struct PublishFailure : std::runtime_error { std::string code; PublishFailure(std::string c, const std::string& m) : std::runtime_error(c + ": " + m), code(std::move(c)) {} };
 // Stores an immutable release and then points the branch at it, in one signed generation. `expectedRevision` must equal the
 // branch's current revision (0 for a new branch) or nothing is written.
-PublishResult publish(release::Author& author, const std::string& lockJson, const fs::path& distDir, int64_t expectedRevision);
+PublishResult publish(release::Author& author, const std::string& lockJson, const fs::path& distDir, int64_t expectedRevision, bool take = false);   // take: move the builds out of distDir
 // Moves a branch to an existing release (forward or back). Always a new, higher revision.
 PublishResult promote(release::Author& author, const std::string& package, const std::string& branch, const std::string& version, int64_t expectedRevision);
 // Revokes every build of a release and withdraws any branch pointing at it.

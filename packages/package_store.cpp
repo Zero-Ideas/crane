@@ -106,7 +106,12 @@ FileMap stage(const Package& pkg, const Payload& payload, const fs::path& tmp) {
         if (ec) storage("cannot copy the payload: " + ec.message());
     } else {
         if (payload.inventory.empty()) bad("an archive needs a signed inventory");
-        extract(payload.file, fmt, tmp, payload.limits);
+        // Never unpack more than was signed for, whatever the archive claims: the free space was checked against that.
+        auto limits = payload.limits;
+        uint64_t declared = 0;
+        for (auto& f : payload.inventory) declared += f.size;
+        limits.maxTotalBytes = std::min(limits.maxTotalBytes, declared);
+        extract(payload.file, fmt, tmp, limits);
     }
     hit("extracted");
     auto actual = listFiles(tmp);

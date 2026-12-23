@@ -59,7 +59,7 @@ public:
 
 // Safety rules for an archive's file list, applied before anything is extracted.
 struct InventoryEntry { std::string path; uint64_t size = 0; bool link = false; bool special = false; };
-struct InventoryLimits { size_t maxEntries = 100000; uint64_t maxTotalBytes = 16ull << 30; };
+struct InventoryLimits { size_t maxEntries = 1000000; uint64_t maxTotalBytes = 1ull << 50; };
 // Throws tuf::Error(Malformed) naming the first unsafe entry.
 void validateInventory(const std::vector<InventoryEntry>& entries, InventoryLimits limits = {});
 }

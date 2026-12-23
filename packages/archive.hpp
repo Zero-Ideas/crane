@@ -15,9 +15,10 @@ struct ExtractedEntry {
     std::string sha256;    // of the bytes written. Empty for directories
 };
 struct ExtractLimits {
-    size_t maxEntries = 100000;
-    uint64_t maxTotalBytes = 16ull << 30;
-    uint64_t maxEntryBytes = 8ull << 30;
+    size_t maxEntries = 1000000;
+    uint64_t maxTotalBytes = 1ull << 50;   // no practical limit. Installing passes what the signed inventory adds up to
+    uint64_t maxEntryBytes = 1ull << 50;
+    bool write = true;                     // false: check and hash everything, but leave nothing on the disk
 };
 enum class Format { Zip, Tar, TarGz, Single };
 Format formatOf(const std::string& fileName);   // by extension. Anything else is a single file

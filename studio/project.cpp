@@ -153,17 +153,30 @@ std::vector<std::string> programsIn(const fs::path& folder, const std::string& o
     return out;
 }
 
-void packZip(const fs::path& source, const fs::path& zip) {
-    constexpr uint64_t MaxBytes = 2ull << 30;
+namespace {
+// Video, archives and most game data don't get smaller. Trying anyway only costs time, so a few samples decide.
+bool worthPacking(const fs::path& file, uint64_t size) {
+    constexpr size_t Sample = 128 * 1024;
+    if (size < 8 * Sample) return true;
+    std::ifstream f(file, std::ios::binary);
+    std::vector<unsigned char> in(Sample), out(compressBound(Sample));
+    uint64_t packed = 0, read = 0;
+    for (int k = 0; k < 8 && f; ++k) {
+        f.seekg((std::streamoff)((size - Sample) / 7 * k));
+        f.read((char*)in.data(), Sample);
+        uLongf n = (uLongf)out.size();
+        if (f.gcount() != (std::streamsize)Sample || compress2(out.data(), &n, in.data(), Sample, 1) != Z_OK) return true;
+        packed += n; read += Sample;
+    }
+    return !read || packed < read / 100 * 97;
+}
+}
+
+void packZip(const fs::path& source, const fs::path& zip, uint64_t big) {
     struct Item { fs::path file; std::string name; uint64_t size; };
     std::vector<Item> items;
     uint64_t total = 0;
-    auto add = [&](const fs::path& f, const fs::path& name) {
-        items.push_back({f, utf8(name), (uint64_t)fs::file_size(f)});
-        total += items.back().size;
-        need(items.size() <= 65000, "That folder has more than 65,000 files, which is more than a package can hold");
-        need(total <= MaxBytes, "That is over 2 GB, which is more than a package can hold");
-    };
+    auto add = [&](const fs::path& f, const fs::path& name) { items.push_back({f, utf8(name), (uint64_t)fs::file_size(f)}); total += items.back().size; };
     need(fs::exists(source), "Cannot find " + utf8(source));
     if (fs::is_directory(source)) {
         for (auto& e : fs::recursive_directory_iterator(source)) {
@@ -178,18 +191,23 @@ void packZip(const fs::path& source, const fs::path& zip) {
 
     std::ofstream out(zip, std::ios::binary | std::ios::trunc);
     need((bool)out, "Cannot write the package file");
+    const std::string full = "Cannot write the package file. Is the disk full?";
+    constexpr uint32_t Elsewhere = 0xFFFFFFFFu;                              // zip64: the real value is in an extra field
     std::string directory;
     auto u16 = [](std::string& s, uint32_t v) { s += (char)(v & 255); s += (char)(v >> 8 & 255); };
     auto u32 = [&](std::string& s, uint32_t v) { u16(s, v & 0xffff); u16(s, v >> 16); };
-    std::vector<unsigned char> in(1 << 18), buf(1 << 18);
+    auto u64 = [&](std::string& s, uint64_t v) { u32(s, (uint32_t)v); u32(s, (uint32_t)(v >> 32)); };
+    std::vector<unsigned char> in(1 << 20), buf(1 << 20);
     for (auto& it : items) {
         need(it.name.size() <= 512, "This path is too long to publish: " + it.name);
         auto offset = (uint64_t)out.tellp();
-        auto fields = [&](std::string& s, uint32_t crc, uint32_t csize, uint32_t size) {
-            u16(s, 20); u16(s, 0x800); u16(s, 8); u16(s, 0); u16(s, 0x21);      // UTF-8 names, deflate, a fixed date: same files, same package
-            u32(s, crc); u32(s, csize); u32(s, size); u16(s, (uint32_t)it.name.size()); u16(s, 0);
+        bool wide = it.size >= big, squeeze = worthPacking(it.file, it.size);
+        auto fields = [&](std::string& s, uint32_t crc, uint64_t csize, uint64_t size, uint32_t extra, bool far) {
+            u16(s, wide || far ? 45 : 20); u16(s, 0x800); u16(s, squeeze ? 8 : 0); u16(s, 0); u16(s, 0x21);   // UTF-8 names, a fixed date: same files, same package
+            u32(s, crc); u32(s, wide ? Elsewhere : (uint32_t)csize); u32(s, wide ? Elsewhere : (uint32_t)size); u16(s, (uint32_t)it.name.size()); u16(s, extra);
         };
-        std::string head("PK\x03\x04", 4); fields(head, 0, 0, 0); head += it.name;
+        std::string head("PK\x03\x04", 4); fields(head, 0, 0, 0, wide ? 20 : 0, false); head += it.name;
+        if (wide) { u16(head, 1); u16(head, 16); u64(head, 0); u64(head, 0); }
         out.write(head.data(), (std::streamsize)head.size());
         std::ifstream f(it.file, std::ios::binary);
         need((bool)f, "Cannot read " + utf8(it.file));
@@ -203,29 +221,47 @@ void packZip(const fs::path& source, const fs::path& zip) {
             auto got = (uInt)f.gcount(); last = f.eof();
             need(last || (bool)f, "Cannot read " + utf8(it.file));
             crc = (uint32_t)crc32(crc, in.data(), got); size += got;
-            z.next_in = in.data(); z.avail_in = got;
-            do {
-                z.next_out = buf.data(); z.avail_out = (uInt)buf.size();
-                deflate(&z, last ? Z_FINISH : Z_NO_FLUSH);
-                auto n = buf.size() - z.avail_out; csize += n;
-                out.write((char*)buf.data(), (std::streamsize)n);
-            } while (z.avail_out == 0);
+            need(size <= it.size, "A file changed while it was being packed: " + utf8(it.file));
+            if (!squeeze) { out.write((char*)in.data(), got); csize += got; }
+            else {
+                z.next_in = in.data(); z.avail_in = got;
+                do {
+                    z.next_out = buf.data(); z.avail_out = (uInt)buf.size();
+                    deflate(&z, last ? Z_FINISH : Z_NO_FLUSH);
+                    auto n = buf.size() - z.avail_out; csize += n;
+                    out.write((char*)buf.data(), (std::streamsize)n);
+                } while (z.avail_out == 0);
+            }
+            need((bool)out, full);
         }
         need(size == it.size, "A file changed while it was being packed: " + utf8(it.file));
         auto after = out.tellp();
-        need((uint64_t)after < 0xFFFFFFFFull, "The package is too large");
-        std::string patch; u32(patch, crc); u32(patch, (uint32_t)csize); u32(patch, (uint32_t)size);
-        out.seekp((std::streamoff)offset + 14); out.write(patch.data(), 12); out.seekp(after);
-        directory += std::string("PK\x01\x02", 4); u16(directory, 20); fields(directory, crc, (uint32_t)csize, (uint32_t)size);
-        u16(directory, 0); u16(directory, 0); u16(directory, 0); u32(directory, 0); u32(directory, (uint32_t)offset); directory += it.name;
+        std::string patch; u32(patch, crc);
+        if (!wide) { u32(patch, (uint32_t)csize); u32(patch, (uint32_t)size); }
+        out.seekp((std::streamoff)offset + 14); out.write(patch.data(), (std::streamsize)patch.size());
+        if (wide) { std::string sizes; u64(sizes, size); u64(sizes, csize); out.seekp((std::streamoff)(offset + 30 + it.name.size() + 4)); out.write(sizes.data(), 16); }
+        out.seekp(after);
+        bool far = offset >= big;
+        std::string extra; if (wide) { u64(extra, size); u64(extra, csize); } if (far) u64(extra, offset);
+        if (!extra.empty()) { std::string h; u16(h, 1); u16(h, (uint32_t)extra.size()); extra = h + extra; }
+        directory += std::string("PK\x01\x02", 4); u16(directory, 45); fields(directory, crc, csize, size, (uint32_t)extra.size(), far);
+        u16(directory, 0); u16(directory, 0); u16(directory, 0); u32(directory, 0); u32(directory, far ? Elsewhere : (uint32_t)offset); directory += it.name + extra;
     }
     auto at = (uint64_t)out.tellp();
-    std::string tail("PK\x05\x06", 4);
-    u16(tail, 0); u16(tail, 0); u16(tail, (uint32_t)items.size()); u16(tail, (uint32_t)items.size());
-    u32(tail, (uint32_t)directory.size()); u32(tail, (uint32_t)at); u16(tail, 0);
+    std::string tail;
+    bool wide = items.size() >= 0xFFFF || directory.size() >= big || at >= big;
+    if (wide) {
+        tail = std::string("PK\x06\x06", 4); u64(tail, 44); u16(tail, 45); u16(tail, 45); u32(tail, 0); u32(tail, 0);
+        u64(tail, items.size()); u64(tail, items.size()); u64(tail, directory.size()); u64(tail, at);
+        tail += std::string("PK\x06\x07", 4); u32(tail, 0); u64(tail, at + directory.size()); u32(tail, 1);
+    }
+    tail += std::string("PK\x05\x06", 4);
+    auto count = wide ? 0xFFFFu : (uint32_t)items.size();
+    u16(tail, 0); u16(tail, 0); u16(tail, count); u16(tail, count);
+    u32(tail, wide ? Elsewhere : (uint32_t)directory.size()); u32(tail, wide ? Elsewhere : (uint32_t)at); u16(tail, 0);
     out << directory << tail;
     out.flush();
-    need((bool)out && at + directory.size() < 0xFFFFFFFFull, "Cannot write the package file. Is the disk full?");
+    need((bool)out, full);
 }
 
 Published publishProject(const json& spec, const fs::path& home, int64_t now) {
@@ -235,28 +271,24 @@ Published publishProject(const json& spec, const fs::path& home, int64_t now) {
     Scratch scratch(home / ("work-" + tuf::toHex(r, sizeof r)));
     auto dist = scratch.path / "dist";
     fs::create_directories(dist);
-    uint64_t largest = 0;
     for (auto& b : list(spec, "builds")) {
         auto source = fs::absolute(fs::u8path(text(b, "source")));
         need(fs::exists(source), "Cannot find " + utf8(source));
         release::requireOutside(keys, source);                   // never pack the signing keys
         auto file = dist / buildName(b, source);
         release::reportLog("Packing " + utf8(source.filename()) + " for " + text(b, "os") + " " + text(b, "arch"));
-        if (packed(source) && fs::is_regular_file(source)) {
-            need(fs::file_size(source) <= (2ull << 30), "That is over 2 GB, which is more than a package can hold");
-            fs::copy_file(source, file);
-        } else packZip(source, file);
-        largest = std::max<uint64_t>(largest, fs::file_size(file));
+        if (packed(source) && fs::is_regular_file(source)) fs::copy_file(source, file);
+        else packZip(source, file);
     }
-    // Bigger chunks for bigger builds keep the signed list of hashes small.
-    size_t chunk = 256 * 1024; while (largest / chunk > 1024) chunk *= 2;
     release::reportLog("Checking the package");
-    auto lock = buildRelease(manifest, dist, chunk);
+    auto lock = buildRelease(manifest, dist);
     auto doc = json::parse(lock);
-    need(lock.size() < (4u << 20), "This has too many files for one package. Put them in fewer, larger files and try again");
+    need(lock.size() < MaxLock, "This has too many files for one package. Put them in fewer, larger files and try again");
     auto host = release::detectHost();
     for (auto& a : doc["artifacts"])
         if (a["os"] == host.os && (a["arch"] == host.arch || a["arch"] == "universal")) {
+            uint64_t unpacked = 0; for (auto& f : a["inventory"]) unpacked += f["size"].get<uint64_t>();
+            if (unpacked > (4ull << 30)) { release::reportLog("Skipped the test install of this large package. Its contents were read and checked"); break; }
             release::reportLog("Test installing it");
             auto test = testRelease(lock, dist, host, fs::temp_directory_path() / ("cr-" + tuf::toHex(r, 4)));   // short: Windows allows 260 characters
             need(test.ok, test.problems.empty() ? "The test install failed" : "The test install failed: " + test.problems.front().message);
@@ -271,14 +303,14 @@ Published publishProject(const json& spec, const fs::path& home, int64_t now) {
     release::Author author(repo, release::loadKeys(keys), now, 180 * 24 * 3600);
     std::string id = doc["package"]["id"], version = doc["package"]["version"], branch = doc["branch"];
     need(!author.get(releasePath(id, version, "lock.json")), "Version " + version + " is already published. Raise the version, for example to " + nextVersion(version));
-    // Installed copies read at most 5 MB of signed listings per publisher.
+    // Installed copies read at most 64 MB of signed listings per publisher.
     uint64_t listing = 0;
     for (auto& path : author.paths()) listing += path.size() + 200 + json(author.get(path)->custom).dump().size();
     for (auto& a : doc["artifacts"]) listing += 400 + json(json{{"chunks", a["chunks"]}, {"inventory", a["inventory"]}}.dump()).dump().size();
-    need(listing < 4500000, "You have published too many files in total for one publisher. Put files in fewer, larger archives");
+    need(listing < 60000000, "You have published too many files in total for one publisher. Put files in fewer, larger archives");
     auto revision = branchRevision(author, id, branch);
     release::reportLog("Signing version " + version);
-    auto done = publish(author, lock, dist, revision);
+    auto done = publish(author, lock, dist, revision, true);
     return {version, branch, done.branchRevision, repo, repo / "metadata" / "1.root.json"};
 }
 }

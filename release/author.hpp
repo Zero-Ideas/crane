@@ -7,6 +7,7 @@
 namespace crane::release {
 namespace fs = std::filesystem;
 
+std::string sha256OfFile(const std::filesystem::path& file);
 struct KeyPair {
     unsigned char pk[32] = {}, sk[64] = {};
     static KeyPair generate();
@@ -38,6 +39,8 @@ public:
     ~Author();
     std::optional<TargetFileEntry> get(const std::string& path) const;
     // Adds or replaces a target and stores its bytes. Replacing is the caller's decision, so check get() first.
+    // The same for a file of any size, never held in memory. `take` moves it instead of copying it. Throws LengthOrHash when it isn't `sha256`.
+    void putFile(const std::string& path, const fs::path& file, const std::string& sha256, const std::string& customJson, bool take);
     void put(const std::string& path, const std::string& bytes, const std::string& customJson = {});
     void remove(const std::string& path);
     std::vector<std::string> paths() const;            // every target path, sorted

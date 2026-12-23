@@ -63,6 +63,8 @@ From a terminal: `CraneLauncher network-people`, `network-friend-add <code>`, `n
 
 A code finds your computer through the meeting point, which only sees sealed messages, and the files travel directly between the two computers. The code also names your signing key, so nobody else who has it can put their own package behind it. It gives access to that one package, though the signed listing that comes along names your other published packages. To serve packages while your computer is off, host the `studio/repository` folder at an HTTPS address instead. A package holds up to 65,000 files and 2 GB per system. Windows also limits full paths to 260 characters, so use a short install folder for deeply nested files. Studio's **Advanced** page keeps the tools for hand-written manifests.
 
+Packages have no fixed size limit. Everything is read and written in pieces, so memory use stays small. Publishing needs free space for one packed copy; installing needs room for the download and the unpacked files at the same time. Studio test-installs packages of up to 4 GB unpacked; for larger ones it reads and checks the contents without installing them.
+
 ## Transfer speed
 
 Files of 1 MB or more in total travel over [QUIC](https://github.com/ngtcp2/ngtcp2) with BBR, directly between the two computers and separately encrypted. It keeps its speed over long distances and on lines that lose some data. Our copy of ngtcp2 is patched (ports/ngtcp2) to get back to full speed within a second or two of a short disturbance, such as Wi-Fi interference. If that connection can't be made or drops, the transfer carries on over the ordinary one.

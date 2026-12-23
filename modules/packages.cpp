@@ -318,7 +318,7 @@ struct Packages final:module::Feature {
         check(token(r.publisher),"Invalid publisher");
         auto path=studio::releasePath(package,ptr.version,"lock.json");
         auto hit=src.repo->lookup(src.session,path);
-        check(hit.found&&hit.descriptor.length<=(4<<20),"Missing release lock");
+        check(hit.found&&hit.descriptor.length<=int64_t(studio::MaxLock),"Missing release lock");
         auto data=src.targets.readRange(path,0,hit.descriptor.length);
         tuf::Repository::verifyBytes(hit.descriptor,data);
         auto lock=json::parse(data);

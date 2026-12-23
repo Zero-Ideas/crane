@@ -18,7 +18,7 @@ using tuf::Err;
 using tuf::Error;
 
 namespace {
-constexpr int64_t MaxSmall = 4 << 20;   // a release lock lists every file and chunk, so big applications need room
+constexpr int64_t MaxSmall = 60 << 20;   // a release lock lists every file and chunk, so big applications need room
 std::string slurp(const fs::path& p) { std::ifstream in(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()); }
 void writeAtomic(const fs::path& file, const std::string& bytes) {
     std::error_code ec;

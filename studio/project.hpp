@@ -16,8 +16,9 @@ std::string nextVersion(const std::string& version);             // 1.2.3 -> 1.2
 
 // Files that could start the application, best guess first. Relative paths with forward slashes.
 std::vector<std::string> programsIn(const fs::path& folder, const std::string& os, size_t limit = 200);
-// Packs a folder, keeping its structure, or one file. No links. At most 65,000 files and 2 GB.
-void packZip(const fs::path& source, const fs::path& zip);
+// Packs a folder, keeping its structure, or one file, of any size, a piece at a time. No links.
+// Sizes and positions from `big` on are written as zip64. Tests lower it.
+void packZip(const fs::path& source, const fs::path& zip, uint64_t big = 0xF0000000u);
 
 struct Published { std::string version, branch; int64_t revision = 0; fs::path repository, root; };
 // Packs, builds, test-installs when a build fits this computer, then signs and publishes. Uses <home>/repository and

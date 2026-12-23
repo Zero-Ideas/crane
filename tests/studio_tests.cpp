@@ -1,6 +1,8 @@
 // PR 09 end to end: author -> sign and publish -> subscribe -> review -> install -> launch, with a real executable.
 #include "library.hpp"
 #include "studio.hpp"
+#include "project.hpp"
+#include "archive.hpp"
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -69,6 +71,32 @@ static void buildDist(const fs::path& dist, const std::string& version) {
 }
 static int64_t NOW = 1800000000;
 
+// Large packages use zip64. Lowering where it starts makes the same records with small files.
+static void largeZips() {
+    auto src = base / "large";
+    std::string noise(3 << 20, '\0'); randombytes_buf(noise.data(), noise.size());
+    put(src / "a.txt", "first"); put(src / "deep/video.bin", noise); put(src / "deep/zeros.bin", std::string(3 << 20, '\0')); put(src / "empty", ""); put(src / "z.txt", "last");
+    for (uint64_t big : {uint64_t(1), uint64_t(1000), uint64_t(1) << 20, uint64_t(0xF0000000u)}) {
+        auto zip = base / ("large" + std::to_string(big) + ".zip"), to = base / ("large" + std::to_string(big));
+        packZip(src, zip, big);
+        CHECK(fs::file_size(zip) > noise.size() && fs::file_size(zip) < noise.size() + 20000);      // noise as it is, zeros packed
+        auto files = packages::extract(zip, packages::Format::Zip, to);
+        CHECK(files.size() == 5);
+        for (auto& f : files) CHECK(slurp(to / f.path) == slurp(src / f.path) && f.sha256 == tuf::sha256Hex(slurp(src / f.path)));
+        packages::ExtractLimits look; look.write = false;
+        auto listed = packages::extract(zip, packages::Format::Zip, base / "never", look);
+        CHECK(listed.size() == 5 && listed[1].sha256 == files[1].sha256 && !fs::exists(base / "never"));
+        // Damaged large records are refused, never followed.
+        auto bytes = slurp(zip);
+        if (big == 1) for (size_t at : {bytes.size() - 22 - 20 + 8, bytes.size() - 22 - 20 - 56 + 48, bytes.size() - 22 - 20 - 56 + 40, bytes.size() - 22 - 20 - 56 + 32}) {
+            auto broken = bytes; for (int k = 0; k < 7; ++k) broken[at + k] = '\xff';
+            put(base / "broken.zip", broken);
+            bool refused = false; try { packages::extract(base / "broken.zip", packages::Format::Zip, base / "never", look); } catch (const tuf::Error&) { refused = true; }
+            CHECK(refused);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::cerr << "usage: studio_tests <real executable>\n"; return 2; }
     if (sodium_init() < 0) return 1;
@@ -79,6 +107,9 @@ int main(int argc, char** argv) {
         fs::create_directories(dist); fs::create_directories(appProfile);
         auto serveArgs = "[\"--profile\", \"" + appProfile.generic_string() + "\", \"serve\"]";
         auto toml1 = manifest("2.4.0", serveArgs, "[\"applications\"]");
+
+        largeZips();
+        std::cout << "Large packages OK\n";
 
         // 1. validate, preview and diagnostics that say what to do
         CHECK(validateProject(toml1).empty());
