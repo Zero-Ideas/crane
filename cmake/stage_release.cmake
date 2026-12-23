@@ -1,7 +1,7 @@
 # Copies one build's files into releases/<os>/<cpu>/ and writes release.json beside them.
 # -DFILES=a|b|c  -DDESTS=dir1|dir2  -DVERSION=x.y.z  -DOS=windows  -DARCH=x64
-# A file that is in use (Crane running from this folder) is left as it is, with a warning: release.json always
-# describes the files actually in the folder, so the folder stays consistent and the next build updates it.
+# A file that is in use (Crane running from this folder) is moved aside: Windows allows that, the running program keeps
+# working, and the next build removes it. Leaving it would mix versions in the folder.
 string(REPLACE "|" ";" files "${FILES}")
 string(REPLACE "|" ";" dests "${DESTS}")
 set(names "")
@@ -22,6 +22,11 @@ foreach(dest ${dests})
   foreach(f ${files})
     get_filename_component(name "${f}" NAME)
     file(COPY_FILE "${f}" "${dest}/${name}" RESULT copied ONLY_IF_DIFFERENT)
+    if(NOT copied STREQUAL "0")
+      string(RANDOM LENGTH 8 aside)
+      file(RENAME "${dest}/${name}" "${dest}/${name}.${aside}.old" RESULT moved)
+      file(COPY_FILE "${f}" "${dest}/${name}" RESULT copied)
+    endif()
     if(NOT copied STREQUAL "0")
       message(WARNING "${dest}/${name} is in use and was not updated (${copied}). Close Crane and build again.")
     endif()

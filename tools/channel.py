@@ -54,6 +54,12 @@ def upload(folder, repo, tag, releases=None):
         raise SystemExit(f"{folder} is not a CranePublish export (no timestamp asset)")
     if any(p.suffix == ".key" or p.name.endswith(".key") for p in folder.iterdir()):
         raise SystemExit("Refusing to upload key material")
+    # The launcher people download must be the one in this release, not one a running Crane kept a build from replacing.
+    for source, _ in launchers(releases) if releases else []:
+        platform = f"{source.parent.parent.name}/{source.parent.name}"
+        newest = folder / ("crane-" + hashlib.sha256(f"targets/{platform}/release.json".encode()).hexdigest() + ".bin")
+        if json.loads(newest.read_text())["files"][source.name]["sha256"] != hashlib.sha256(source.read_bytes()).hexdigest():
+            raise SystemExit(f"{source} is not the launcher of this release. Build again, or pass --releases")
     ensure_release(repo, tag)
     # Targets and versioned metadata first; the timestamp that points at them last, as a reader expects.
     # The big files belong to one version and never change once signed, so those already there stay.
